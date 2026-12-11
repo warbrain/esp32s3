@@ -1,0 +1,7 @@
+    .section .rodata.voice_hey_jarvis_tflite,"a",@progbits
+    .balign 16
+    .global voice_hey_jarvis_tflite_start
+    .global voice_hey_jarvis_tflite_end
+voice_hey_jarvis_tflite_start:
+    .incbin "@HEY_JARVIS_TFLITE_PATH@"
+voice_hey_jarvis_tflite_end:

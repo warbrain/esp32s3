@@ -1,0 +1,13 @@
+menu "Voice QUIC probe"
+    config QUIC_PROBE_HOST
+        string "Server address"
+        default "10.0.2.2"
+
+    config QUIC_PROBE_SERVER_NAME
+        string "Server name on the test certificate"
+        default "s3voice-test.local"
+
+    config QUIC_PROBE_PORT
+        string "Server UDP port"
+        default "5443"
+endmenu

@@ -18,7 +18,8 @@ namespace hmi::engine
 {
 struct TtsConfig
 {
-    std::string model_path = default_model_path("tts.gguf");
+    std::string model_path;
+    std::string model_family = "qwen3_tts";
     std::string backend = "auto";
     std::string language = "zh";
     std::string voice_id = "serena";
@@ -27,8 +28,8 @@ struct TtsConfig
     int threads = 4;
     base::Logger *logger = nullptr; // Borrowed until stop() returns.
     std::string run_id; // Correlates detached playback acknowledgements.
-    // Optional playback backend. Empty uses the local WASAPI renderer; the
-    // ESP32 bridge installs one that pushes Opus to the board instead.
+    // Optional playback backend. The callback receives external cancellation;
+    // synthesis failures are reported by ReadAudio. Empty uses WASAPI.
     std::function<bool(const audio::detail::ReadAudio &, std::string *,
                        const std::function<bool()> &)> playback;
 };
@@ -36,6 +37,7 @@ struct TtsConfig
 struct TtsStatistics
 {
     bool model_ready = false;
+    std::string model_family;
     std::string backend;
     std::size_t segments = 0;
     std::size_t generated_segments = 0;
@@ -110,7 +112,8 @@ public:
 private:
     bool synthesize_internal(std::string_view text, audio::AudioBuffer &out, std::string *error,
                              bool worker_request, std::uint64_t worker_generation,
-                             std::string_view utterance_language = {});
+                             std::string_view utterance_language = {},
+                             const std::function<bool(audio::AudioBuffer)> &publish_pcm = {});
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

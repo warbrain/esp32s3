@@ -57,6 +57,16 @@ function(hmi_require_project_path path description)
   endif()
 endfunction()
 
+# Keep configurable library sources in the same tree as the fixed dependencies.
+function(hmi_require_third_party_path path description)
+  _hmi_resolve_project_path("${path}" "${description}" _project _selected ${ARGN})
+  set(_third_party "${_project}/3rd_party")
+  cmake_path(IS_PREFIX _third_party "${_selected}" NORMALIZE _inside_third_party)
+  if(NOT _inside_third_party)
+    message(FATAL_ERROR "${description} must stay inside the project 3rd_party directory: ${path}")
+  endif()
+endfunction()
+
 # Generated files belong to the physical build tree, including nested builds.
 function(hmi_require_build_path path description)
   if(ARGC GREATER 2)

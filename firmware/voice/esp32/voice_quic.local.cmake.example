@@ -1,0 +1,11 @@
+# Copy this file to voice_quic.local.cmake and edit the values below.
+# The local file is excluded from git because it contains the shared device key.
+# The PC address that the watch reaches on the local network.
+set(VOICE_QUIC_HOST "voice")
+# This identity must match a DNS name or IP address in the PC certificate SAN.
+set(VOICE_QUIC_SERVER_NAME "voice.local")
+set(VOICE_QUIC_PORT "5443")
+# Public CA/server certificate PEM; do not put the PC private key here.
+set(VOICE_QUIC_CA "D:/certs/voice-quic-ca.pem")
+# Use the same 64 lowercase hexadecimal characters in the PC app.yaml.
+set(VOICE_QUIC_DEVICE_KEY "replace-with-64-lowercase-hex-characters")

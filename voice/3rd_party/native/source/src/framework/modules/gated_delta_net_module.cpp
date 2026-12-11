@@ -102,7 +102,7 @@ GatedDeltaNetOutput GatedDeltaNetModule::build(core::ModuleBuildContext & ctx,
         }
         x = round(x);
         const auto repeats = config_.value_heads / config_.key_heads;
-        if (repeats != 1) {
+        if (repeats != 1 && !config_.tiled_qk_heads) {
             auto * shaped = ggml_reshape_4d(g, ggml_cont(g, x.tensor), config_.key_head_dim, 1, config_.key_heads, rows);
             auto * repeated = ggml_repeat_4d(g, shaped, config_.key_head_dim, repeats, config_.key_heads, rows);
             x = core::wrap_tensor(ggml_reshape_4d(g, repeated, config_.key_head_dim, config_.value_heads, steps, batch),

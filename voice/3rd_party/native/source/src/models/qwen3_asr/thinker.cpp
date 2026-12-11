@@ -381,10 +381,8 @@ public:
             if (!layer.key.has_value() || !layer.value.has_value()) {
                 throw std::runtime_error("Qwen3 ASR thinker prefill decoder did not return K/V state");
             }
-            // The graph allocator recycles intermediates, and the decoder K/V is an
-            // intermediate that run() has to read back afterwards. Copy each one into
-            // a tensor of its own and mark it as a graph output, which is what keeps
-            // it off the reuse list. Same shape as CausalDecoderRuntime prefill.
+            // Keep each prefix live after prefill so decode can copy it before the
+            // prefill graph is reused. The graph allocator recycles intermediates.
             auto * key = ggml_cpy(
                 ctx_.get(),
                 layer.key->tensor,
@@ -395,18 +393,18 @@ public:
                 ggml_dup_tensor(ctx_.get(), layer.value->tensor));
             ggml_set_output(key);
             ggml_set_output(value);
-            keys_.push_back(key);
-            values_.push_back(value);
+            keys_.push_back(core::wrap_tensor(key, layer.key->shape, layer.key->type));
+            values_.push_back(core::wrap_tensor(value, layer.value->shape, layer.value->type));
         }
         logits_ = decoder_out.logits.tensor;
         ggml_set_output(logits_);
         graph_ = ggml_new_graph_custom(ctx_.get(), 65536, false);
         ggml_build_forward_expand(graph_, logits_);
-        for (auto * key : keys_) {
-            ggml_build_forward_expand(graph_, key);
+        for (const auto & key : keys_) {
+            ggml_build_forward_expand(graph_, key.tensor);
         }
-        for (auto * value : values_) {
-            ggml_build_forward_expand(graph_, value);
+        for (const auto & value : values_) {
+            ggml_build_forward_expand(graph_, value.tensor);
         }
         // unique_ptr so a throw below (or from later ctor statements) frees
         // whatever the allocator already reserved; a throwing constructor
@@ -445,7 +443,7 @@ public:
         return runtime_.get() == &runtime && prompt_steps_ == prompt_steps && audio_tokens_ == audio_tokens;
     }
 
-    PrefillOutput run(
+    std::vector<float> run(
         const std::vector<int32_t> & token_ids,
         const std::vector<float> & audio_embeddings,
         const std::vector<int32_t> & audio_positions) {
@@ -487,23 +485,55 @@ public:
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Qwen3 ASR thinker prefill graph compute failed");
         }
-        PrefillOutput out;
-        out.logits.resize(static_cast<size_t>(config.output_size));
+        std::vector<float> logits(static_cast<size_t>(config.output_size));
         timing_start = Clock::now();
-        ggml_backend_tensor_get(logits_, out.logits.data(), 0, out.logits.size() * sizeof(float));
-        out.kv_state.current_end = prompt_steps_;
-        out.kv_state.layers.resize(keys_.size());
+        ggml_backend_tensor_get(logits_, logits.data(), 0, logits.size() * sizeof(float));
+        debug::timing_log_scalar("qwen3_asr.thinker.prefill_logits_read_ms", debug::elapsed_ms(timing_start));
+        return logits;
+    }
+
+    runtime::TransformerKVState read_kv_state() const {
+        const auto timing_start = Clock::now();
+        const auto & config = runtime_->assets().config.text_decoder;
+        runtime::TransformerKVState out;
+        out.current_end = prompt_steps_;
+        out.layers.resize(keys_.size());
         const size_t layer_values = static_cast<size_t>(prompt_steps_ * config.num_key_value_heads * head_dim(config));
         for (size_t layer = 0; layer < keys_.size(); ++layer) {
-            auto & state = out.kv_state.layers[layer];
+            auto & state = out.layers[layer];
             state.valid_steps = prompt_steps_;
             state.key.resize(layer_values);
             state.value.resize(layer_values);
-            ggml_backend_tensor_get(keys_[layer], state.key.data(), 0, state.key.size() * sizeof(float));
-            ggml_backend_tensor_get(values_[layer], state.value.data(), 0, state.value.size() * sizeof(float));
+            ggml_backend_tensor_get(keys_[layer].tensor, state.key.data(), 0, state.key.size() * sizeof(float));
+            ggml_backend_tensor_get(values_[layer].tensor, state.value.data(), 0, state.value.size() * sizeof(float));
         }
-        debug::timing_log_scalar("qwen3_asr.thinker.prefill_output_read_ms", engine::debug::elapsed_ms(timing_start, Clock::now()));
+        debug::timing_log_scalar("qwen3_asr.thinker.prefill_host_kv_read_ms", debug::elapsed_ms(timing_start));
         return out;
+    }
+
+    bool import_device_prefix(const ThinkerWeightsRuntime & decode_runtime, runtime::TransformerKVCache & cache) const {
+        if (runtime_.get() != &decode_runtime || runtime_->backend_type() != core::BackendType::Cuda ||
+            decode_runtime.decoder_config().static_cache_type != GGML_TYPE_F32 || prompt_steps_ > cache.cache_steps()) {
+            return false;
+        }
+        const auto buffer_type = ggml_backend_get_default_buffer_type(runtime_->backend());
+        const auto matches = [&](const core::TensorValue & source, const core::TensorValue & target) {
+            auto expected = target.shape;
+            expected.dims[1] = prompt_steps_;
+            return source.shape.rank == expected.rank && source.shape.dims == expected.dims && source.shape.dims[0] == 1 &&
+                   source.type == GGML_TYPE_F32 && target.type == GGML_TYPE_F32 &&
+                   source.tensor->buffer != nullptr && target.tensor->buffer != nullptr &&
+                   ggml_backend_buffer_get_type(source.tensor->buffer) == buffer_type &&
+                   ggml_backend_buffer_get_type(target.tensor->buffer) == buffer_type &&
+                   ggml_is_contiguous(source.tensor) && ggml_is_contiguous(target.tensor);
+        };
+        for (size_t layer = 0; layer < keys_.size(); ++layer) {
+            if (!matches(keys_[layer], cache.key_tensor(layer)) || !matches(values_[layer], cache.value_tensor(layer))) {
+                return false;
+            }
+        }
+        cache.import_prefix(keys_, values_, prompt_steps_);
+        return true;
     }
 
 private:
@@ -516,8 +546,8 @@ private:
     ggml_tensor * audio_positions_ = nullptr;
     ggml_tensor * positions_ = nullptr;
     ggml_tensor * logits_ = nullptr;
-    std::vector<ggml_tensor *> keys_;
-    std::vector<ggml_tensor *> values_;
+    std::vector<core::TensorValue> keys_;
+    std::vector<core::TensorValue> values_;
     std::vector<int32_t> position_ids_;
     ggml_cgraph * graph_ = nullptr;
     std::unique_ptr<std::remove_pointer_t<ggml_gallocr_t>, GgmlGallocrDeleter> gallocr_;
@@ -728,8 +758,14 @@ public:
         return runtime_.get() == &runtime && cache_steps_ >= required_steps;
     }
 
-    void import_state(const runtime::TransformerKVState & state) {
-        step_cache_.import_state(state);
+    void import_prefill(const PrefillGraph & prefill) {
+        const auto start = Clock::now();
+        const bool device_copy = prefill.import_device_prefix(*runtime_, step_cache_);
+        if (!device_copy) {
+            step_cache_.import_state(prefill.read_kv_state());
+        }
+        debug::trace_log_scalar("qwen3_asr.thinker.device_kv_prefix", static_cast<int>(device_copy));
+        debug::timing_log_scalar("qwen3_asr.thinker.prefill_kv_transfer_ms", debug::elapsed_ms(start));
     }
 
     std::vector<float> run_step(int32_t token) {
@@ -837,7 +873,8 @@ struct Qwen3ASRThinkerRuntime::Impl {
         auto timing_start = Clock::now();
         validate_prompt_audio(prompt, audio_embeddings);
         debug::timing_log_scalar("qwen3_asr.thinker.prompt_prepare_ms", engine::debug::elapsed_ms(timing_start, Clock::now()));
-        if (prefill_graph == nullptr || !prefill_graph->matches(*weights, prompt_steps, audio_embeddings.tokens)) {
+        const bool reuse_prefill = prefill_graph && prefill_graph->matches(*weights, prompt_steps, audio_embeddings.tokens);
+        if (!reuse_prefill) {
             // drop the old graph (and its cuda_graphs cache entry) before
             // allocating the replacement: assigning over a live unique_ptr
             // holds both arenas at once at the rebuild peak
@@ -852,23 +889,23 @@ struct Qwen3ASRThinkerRuntime::Impl {
             debug::trace_log_scalar("qwen3_asr.thinker.prefill_prompt_steps", prompt_steps);
         }
         timing_start = Clock::now();
-        auto prefill = prefill_graph->run(
+        auto logits = prefill_graph->run(
             prompt.input_ids,
             audio_embeddings.values,
             prompt.audio_token_positions);
-        debug::timing_log_scalar("qwen3_asr.thinker.prefill_total_ms", engine::debug::elapsed_ms(timing_start, Clock::now()));
+        debug::timing_log_scalar("qwen3_asr.thinker.prefill_run_ms", debug::elapsed_ms(timing_start));
         const int64_t required_cache_steps = prompt_steps + options.max_new_tokens;
-        if (decode_graph == nullptr || !decode_graph->can_run(*weights, required_cache_steps)) {
+        const bool reuse_decode = decode_graph && decode_graph->can_run(*weights, required_cache_steps);
+        if (!reuse_decode) {
             decode_graph.reset();
             decode_graph = std::make_unique<DecodeGraph>(weights, required_cache_steps, decode_graph_arena_bytes);
         } else {
             debug::timing_log_scalar("qwen3_asr.thinker.decode.graph.build_ms", 0.0);
             debug::trace_log_scalar("qwen3_asr.thinker.decode_cache_steps", required_cache_steps);
         }
-        decode_graph->import_state(prefill.kv_state);
+        decode_graph->import_prefill(*prefill_graph);
 
         Qwen3ASRGeneratedTokens out;
-        std::vector<float> logits = std::move(prefill.logits);
         timing_start = Clock::now();
         for (int64_t step = 0; step < options.max_new_tokens; ++step) {
             const int32_t token = argmax_index(logits);
@@ -879,6 +916,11 @@ struct Qwen3ASRThinkerRuntime::Impl {
             logits = decode_graph->run_step(token);
         }
         debug::timing_log_scalar("qwen3_asr.thinker.decode_total_ms", engine::debug::elapsed_ms(timing_start, Clock::now()));
+        debug::timing_log_scalar("qwen3_asr.thinker.prompt_tokens", prompt_steps);
+        debug::timing_log_scalar("qwen3_asr.thinker.audio_tokens", audio_embeddings.tokens);
+        debug::timing_log_scalar("qwen3_asr.thinker.generated_tokens", out.token_ids.size());
+        debug::timing_log_scalar("qwen3_asr.thinker.prefill_graph_reused", reuse_prefill);
+        debug::timing_log_scalar("qwen3_asr.thinker.decode_graph_reused", reuse_decode);
         return out;
     }
 
@@ -907,10 +949,10 @@ struct Qwen3ASRThinkerRuntime::Impl {
                 prefill_graph = std::make_unique<PrefillGraph>(
                     weights, steps, embeddings[lane].tokens, prefill_graph_arena_bytes);
             }
-            prefills.push_back(prefill_graph->run(
-                prompt.input_ids, embeddings[lane].values, prompt.audio_token_positions));
+            auto logits = prefill_graph->run(prompt.input_ids, embeddings[lane].values, prompt.audio_token_positions);
+            prefills.push_back({std::move(logits), prefill_graph->read_kv_state()});
         }
-        debug::timing_log_scalar("qwen3_asr.thinker.prefill_total_ms", debug::elapsed_ms(prefill_start));
+        debug::timing_log_scalar("qwen3_asr.thinker.batched.prefill_total_ms", debug::elapsed_ms(prefill_start));
         if (!batched_decoder) {
             modules::CausalDecoderRuntimeConfig runtime_config;
             runtime_config.trace_name = "qwen3_asr.thinker.batched";

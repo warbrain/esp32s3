@@ -2,7 +2,6 @@
 #include "engine/asr_session.hpp"
 #include "engine/native_client.hpp"
 #include "engine/tts_session.hpp"
-#include "input/hotkey.hpp"
 #include "base/performance.hpp"
 
 #include <windows.h>
@@ -39,7 +38,6 @@ struct Options
     int timeout = 180;
     int tts_idle_check = 0;
     bool capture = false;
-    bool hotkeys = false;
     bool sdk_only = false;
     bool help = false;
 };
@@ -61,7 +59,6 @@ Options options(int argc, wchar_t **argv)
         const std::wstring key = argv[index];
         if (key == L"--help") out.help = true;
         else if (key == L"--check-capture") out.capture = true;
-        else if (key == L"--check-hotkeys") out.hotkeys = true;
         else if (key == L"--sdk-only") out.sdk_only = true;
         else
         {
@@ -249,12 +246,11 @@ int wmain(int argc, wchar_t **argv)
         if (config.help)
         {
             std::printf("usage: hmi_app_startup_probe [--model-dir PATH] [--backend auto|cpu|cuda|vulkan] "
-                "[--threads 1..256] [--timeout 1..600] [--check-hotkeys] [--check-capture]\n"
-                "Loads ASR, retains it while TTS loads and synthesizes one phrase, then releases both.\n"
-                "No playback, input injection or actions. Microphone and global hotkeys are skipped unless explicitly requested.\n"
+                "[--threads 1..256] [--timeout 1..600] [--check-capture]\n"
+                "Loads ASR, retains it while TTS synthesizes one phrase in memory, then releases both.\n"
                 "--tts-idle-check 1..30 enables ASR consistency and memory checks before/after TTS idle release; default skips recognition.\n"
-                "--sdk-only reports SDK initialization stages without loading models, microphone, or hotkeys.\n"
-                "--check-capture briefly opens the microphone and discards samples; --check-hotkeys checks registration only.\n");
+                "--sdk-only reports SDK initialization stages.\n"
+                "--check-capture briefly opens the microphone and discards samples.\n");
             return 0;
         }
         const Deadline deadline(config.timeout);
@@ -267,8 +263,8 @@ int wmain(int argc, wchar_t **argv)
         const auto total = Clock::now();
         hmi::base::PerformanceSampler performance;
         if (config.tts_idle_check != 0) performance.start();
-        std::printf("STARTUP backend=%s threads=%d microphone=%s hotkeys=%s\n", config.backend.c_str(),
-            config.threads, config.capture ? "requested" : "skipped", config.hotkeys ? "requested" : "skipped");
+        std::printf("STARTUP backend=%s threads=%d microphone=%s\n", config.backend.c_str(),
+            config.threads, config.capture ? "requested" : "skipped");
         std::fflush(stdout);
         hmi::engine::Client client;
         std::string error;
@@ -313,7 +309,9 @@ int wmain(int argc, wchar_t **argv)
         if (generated.sample_rate < 8000 || generated.channels < 1 || generated.samples.empty() ||
             !std::all_of(generated.samples.begin(), generated.samples.end(), [](float value) { return std::isfinite(value); }))
         { report("tts_warmup", "FAIL", start, "SDK did not return valid owned PCM"); return 5; }
-        report("tts_warmup", "PASS", start, tts_config.model_path + " frames=" +
+        const auto tts_stats = tts.statistics();
+        report("tts_warmup", "PASS", start, "model_family=" + tts_stats.model_family +
+            " backend=" + tts_stats.backend + " frames=" +
             std::to_string(generated.samples.size() / static_cast<std::size_t>(generated.channels)));
         if (config.tts_idle_check != 0 && !idle_validation(asr, tts, generated, config.tts_idle_check, performance)) return 8;
 
@@ -325,17 +323,6 @@ int wmain(int argc, wchar_t **argv)
             { report("microphone", "FAIL", start, error); return 6; }
             capture.stop();
             report("microphone", "PASS", start, "WASAPI initialized; samples discarded");
-        }
-        if (config.hotkeys)
-        {
-            hmi::input::Hotkeys hotkeys;
-            start = Clock::now();
-            if (!hotkeys.start({}, [](hmi::input::HotkeyEvent) {}, &error))
-            { report("hotkeys", "FAIL", start, error); return 7; }
-            const std::string bindings = "hold=" + hotkeys.bindings().hold + " toggle=" + hotkeys.bindings().toggle;
-            hotkeys.stop();
-            report("hotkeys", error.empty() ? "PASS" : "WARN", start,
-                error.empty() ? bindings + "; registration only; no keys injected" : error);
         }
         report(config.tts_idle_check != 0 ? "idle_validation" : "models_resident", "PASS", total,
             config.tts_idle_check != 0 ? "TTS idle release and resident ASR recognition consistency verified" :

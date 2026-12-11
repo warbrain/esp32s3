@@ -20,7 +20,7 @@ namespace hmi::engine::detail
 struct TtsPipelineStatistics
 {
     std::size_t segments = 0;
-    std::size_t generated_segments = 0; // Successfully published PCM segments.
+    std::size_t generated_segments = 0; // Text segments that published PCM.
     std::size_t generated_audio_frames = 0; // Per-channel PCM frames, not played frames.
     std::size_t queue_high_water = 0;
     double first_audio_ms = 0.0; // PCM ready, not the first audible sample.
@@ -38,6 +38,8 @@ struct TtsPipelineStatistics
 };
 
 using SegmentSynthesizer = std::function<bool(std::string_view, audio::AudioBuffer &, std::string *)>;
+using TtsPcmSink = std::function<bool(audio::AudioBuffer)>;
+using StreamingSegmentSynthesizer = std::function<bool(std::string_view, const TtsPcmSink &, std::string *)>;
 using StreamPlayer = std::function<bool(const audio::detail::ReadAudio &, std::string *,
                                        const std::function<bool()> &)>;
 // Short observer of detached snapshots; calls never overlap. Exceptions are ignored.
@@ -50,17 +52,20 @@ using SegmentRecovery = std::function<SegmentFailureReason(std::string_view)>;
 inline bool run_tts_pipeline(std::string_view text, const SegmentSynthesizer &synthesize,
                              const StreamPlayer &play, const std::function<bool()> &cancelled,
                              std::string *error, TtsPipelineStatistics *statistics = nullptr,
-                             const TtsPipelineProgress &progress = {}, const SegmentRecovery &recovery = {})
+                             const TtsPipelineProgress &progress = {}, const SegmentRecovery &recovery = {},
+                             const StreamingSegmentSynthesizer &synthesize_stream = {}, bool prefill_stream = false)
 {
     using Clock = std::chrono::steady_clock;
+    constexpr std::size_t queue_capacity = 2;
     const auto started = Clock::now();
     const auto elapsed = [](Clock::time_point since) {
         return std::chrono::duration<double, std::milli>(Clock::now() - since).count();
     };
     if (error) error->clear();
     if (statistics) *statistics = {};
-    const auto segments = split_tts_text(text);
-    if (segments.empty() || !synthesize || !play)
+    const auto segments = split_tts_text(text,
+        synthesize_stream ? TtsSegmentation::Sentence : TtsSegmentation::Responsive);
+    if (segments.empty() || (!synthesize && !synthesize_stream) || !play)
     {
         if (error) *error = "TTS requires valid spoken text and generation/playback callbacks";
         if (statistics) statistics->finish_reason = "producer_failed";
@@ -121,6 +126,7 @@ inline bool run_tts_pipeline(std::string_view text, const SegmentSynthesizer &sy
         return pipeline.stop.load() || pipeline.failed.load() || external_cancelled();
     };
     Clock::time_point consumer_wait_started{};
+    bool prefilling = prefill_stream && static_cast<bool>(synthesize_stream);
     const audio::detail::ReadAudio read = [&](audio::AudioBuffer &out, std::string *detail) {
         out = {};
         const bool stopped = interrupted();
@@ -137,7 +143,10 @@ inline bool run_tts_pipeline(std::string_view text, const SegmentSynthesizer &sy
                 if (detail) *detail = "speech interrupted";
                 return audio::detail::StreamRead::Failed;
             }
-            if (!pipeline.pcm.empty())
+            // Board playback consumes PCM in real time, so allow the next chunk
+            // to arrive before playing the first. A short finished stream can drain at once.
+            if (pipeline.pcm.size() >= queue_capacity || pipeline.complete) prefilling = false;
+            if (!prefilling && !pipeline.pcm.empty())
             {
                 out = std::move(pipeline.pcm.front());
                 pipeline.pcm.pop_front();
@@ -191,32 +200,70 @@ inline bool run_tts_pipeline(std::string_view text, const SegmentSynthesizer &sy
                 struct Segment { std::string text; std::size_t depth = 0; };
                 std::deque<Segment> pending;
                 for (const auto &segment : segments) pending.push_back({segment, 0});
-                while (!pending.empty())
-                {
-                    // Wait before generating, so slow playback cannot trigger
-                    // unbounded prefetch or an unnecessary third queued segment.
-                    for (;;)
+                const auto wait_for_room = [&] {
+                    while (!interrupted())
                     {
-                        if (interrupted()) return;
                         std::unique_lock lock(pipeline.mutex);
-                        if (pipeline.pcm.size() < 2) break;
+                        if (pipeline.pcm.size() < queue_capacity) return true;
                         const auto waiting = Clock::now();
                         pipeline.available.wait_for(lock, std::chrono::milliseconds(20));
                         measured.producer_wait_ms += elapsed(waiting);
                     }
-                    if (interrupted()) return;
+                    return false;
+                };
+                while (!pending.empty())
+                {
+                    if (!wait_for_room()) return;
                     auto segment = std::move(pending.front());
                     pending.pop_front();
-                    audio::AudioBuffer audio;
+                    std::size_t segment_frames = 0;
+                    int segment_rate = 0, segment_channels = 0;
+                    const TtsPcmSink publish = [&](audio::AudioBuffer audio) {
+                        if (!wait_for_room()) return false;
+                        if (audio.sample_rate < 8000 || audio.sample_rate > 192000 || audio.channels < 1 ||
+                            audio.channels > 8 || audio.samples.empty() ||
+                            audio.samples.size() % static_cast<std::size_t>(audio.channels) != 0 ||
+                            (segment_frames != 0 &&
+                                (segment_rate != audio.sample_rate || segment_channels != audio.channels)) ||
+                            !std::all_of(audio.samples.begin(), audio.samples.end(), [](float value) { return std::isfinite(value); }))
+                        {
+                            fail("TTS segment returned invalid PCM");
+                            return false;
+                        }
+                        const auto frames = audio.samples.size() / static_cast<std::size_t>(audio.channels);
+                        if (frames > static_cast<std::size_t>(audio.sample_rate) * 300 - segment_frames)
+                        {
+                            fail("TTS segment returned excessive PCM");
+                            return false;
+                        }
+                        {
+                            std::lock_guard lock(pipeline.mutex);
+                            if (pipeline.stop.load() || pipeline.failed.load()) return false;
+                            segment_rate = audio.sample_rate;
+                            segment_channels = audio.channels;
+                            pipeline.pcm.push_back(std::move(audio));
+                            if (segment_frames == 0 && ++measured.generated_segments == 1)
+                                measured.first_audio_ms = elapsed(started);
+                            segment_frames += frames;
+                            measured.generated_audio_frames += frames;
+                            measured.audio_seconds += static_cast<double>(frames) / segment_rate;
+                            measured.queue_high_water = std::max(measured.queue_high_water, pipeline.pcm.size());
+                        }
+                        pipeline.available.notify_all();
+                        publish_progress();
+                        return true;
+                    };
                     std::string detail;
                     if (segment.depth != 0) ++measured.recovery_attempts;
                     const auto generation_started = Clock::now();
-                    const bool ok = synthesize(segment.text, audio, &detail);
+                    audio::AudioBuffer audio;
+                    const bool ok = synthesize_stream ? synthesize_stream(segment.text, publish, &detail) :
+                                                       synthesize(segment.text, audio, &detail);
                     measured.synthesis_ms += elapsed(generation_started);
                     if (interrupted()) return;
-                    if (!ok)
+                    if (!ok || (synthesize_stream && segment_frames == 0))
                     {
-                        const auto reason = recovery ? recovery(segment.text) : SegmentFailureReason::Other;
+                        const auto reason = segment_frames == 0 && recovery ? recovery(segment.text) : SegmentFailureReason::Other;
                         if (interrupted()) return;
                         if (reason == SegmentFailureReason::LengthLimit)
                         {
@@ -237,31 +284,8 @@ inline bool run_tts_pipeline(std::string_view text, const SegmentSynthesizer &sy
                             reason == SegmentFailureReason::LengthLimit ? "generation_limit" : "producer_failed");
                         return;
                     }
-                    if (interrupted()) return;
-                    if (audio.sample_rate < 8000 || audio.sample_rate > 192000 || audio.channels < 1 ||
-                        audio.channels > 8 || audio.samples.empty() ||
-                        audio.samples.size() % static_cast<std::size_t>(audio.channels) != 0 ||
-                        audio.samples.size() / static_cast<std::size_t>(audio.channels) >
-                            static_cast<std::size_t>(audio.sample_rate) * 300 ||
-                        !std::all_of(audio.samples.begin(), audio.samples.end(), [](float value) { return std::isfinite(value); }))
-                    {
-                        fail("TTS segment returned invalid PCM");
-                        return;
-                    }
-                    const auto audio_frames = audio.samples.size() / static_cast<std::size_t>(audio.channels);
-                    const auto audio_seconds = static_cast<double>(audio_frames) / audio.sample_rate;
-                    {
-                        std::lock_guard lock(pipeline.mutex);
-                        if (pipeline.stop.load() || pipeline.failed.load()) return;
-                        pipeline.pcm.push_back(std::move(audio));
-                        ++measured.generated_segments;
-                        measured.generated_audio_frames += audio_frames;
-                        measured.audio_seconds += audio_seconds;
-                        if (measured.generated_segments == 1) measured.first_audio_ms = elapsed(started);
-                        measured.queue_high_water = std::max(measured.queue_high_water, pipeline.pcm.size());
-                    }
-                    pipeline.available.notify_all();
-                    publish_progress();
+                    if (!synthesize_stream && !publish(std::move(audio))) return;
+                    if (synthesize_stream) publish_progress();
                 }
             }
             catch (const std::exception &exception) { fail(std::string("TTS generation failed: ") + exception.what()); }

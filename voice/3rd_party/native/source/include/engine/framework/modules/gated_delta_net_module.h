@@ -21,6 +21,7 @@ struct GatedDeltaNetConfig {
     GatedDeltaNetQkNorm qk_norm = GatedDeltaNetQkNorm::L2;
     float qk_epsilon = 1e-6F;
     ggml_prec projection_precision = GGML_PREC_DEFAULT;
+    bool tiled_qk_heads = false;
 };
 
 struct GatedDeltaNetWeights {

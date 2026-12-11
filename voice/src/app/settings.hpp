@@ -14,6 +14,8 @@ struct Settings
 {
     VoiceOptions voice;
     base::LoggerOptions logging;
+    // Protect a legacy rules file from log or history writes without loading its contents.
+    std::filesystem::path legacy_rules_file;
 };
 
 std::filesystem::path executable_directory();

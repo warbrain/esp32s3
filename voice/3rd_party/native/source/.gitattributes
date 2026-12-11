@@ -1,6 +1,7 @@
 # Keep the line endings expected by the SDK package's license checksums.
 /LICENSE text eol=lf
 /licenses/H-GTCRN-LICENSE text eol=lf
+/licenses/Silero-VAD-LICENSE text eol=crlf
 /external/cJSON/LICENSE text eol=lf
 /external/libyaml/License text eol=lf
 /external/ggml/AUTHORS text eol=crlf

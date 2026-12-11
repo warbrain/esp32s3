@@ -1,7 +1,9 @@
 // Include the transport before SDK headers that may include windows.h.
 #include <httplib.h>
 
+#include "engine/audio_duration.hpp"
 #include "server/inference_http.hpp"
+#include "server/inference_queue.hpp"
 #include "server/inference_session.hpp"
 #include "util/json_reader.hpp"
 #include "util/json_writer.hpp"
@@ -21,7 +23,9 @@ namespace hmi::server
 {
 namespace
 {
-constexpr std::size_t kMaximumBodyBytes = 1024 * 1024;
+// A 16 kHz mono PCM16 WAV uses 32,000 bytes per second, plus its RIFF chunks.
+constexpr std::size_t kWavBytesPerSecond = 32000;
+constexpr std::size_t kMaximumBodyBytes = engine::kMaximumAudioSeconds * kWavBytesPerSecond + 64 * 1024;
 constexpr std::size_t kMaximumJsonBytes = 32 * 1024;
 constexpr std::size_t kMaximumOutputBytes = 32 * 1024 * 1024;
 
@@ -110,7 +114,7 @@ bool decode_wav(std::string_view body, std::vector<float> &pcm)
         if (name == "fmt ")
         {
             if (format_seen || length < 16 || read_u16(chunk) != 1 || read_u16(chunk + 2) != 1 ||
-                read_u32(chunk + 4) != 16000 || read_u32(chunk + 8) != 32000 ||
+                read_u32(chunk + 4) != 16000 || read_u32(chunk + 8) != kWavBytesPerSecond ||
                 read_u16(chunk + 12) != 2 || read_u16(chunk + 14) != 16) return false;
             format_seen = true;
         }
@@ -184,16 +188,20 @@ bool encode_wav(const audio::AudioBuffer &audio, std::string &wav)
 
 struct HttpServer::Impl
 {
-    InferenceSession &session;
+    using Clock = std::chrono::steady_clock;
+
+    std::vector<InferenceSession *> sessions;
     HttpOptions options;
+    InferenceQueue inference_queue;
     httplib::Server server;
     std::mutex lifecycle;
     std::atomic<bool> stopping{false};
     std::atomic<bool> listening{false};
     bool bound = false;
 
-    Impl(InferenceSession &inference, HttpOptions config)
-        : session(inference), options(std::move(config))
+    Impl(std::vector<InferenceSession *> inference, HttpOptions config)
+        : sessions(std::move(inference)), options(std::move(config)),
+          inference_queue(sessions.size(), options.inference_queue, options.inference_wait)
     {
         server.new_task_queue = [this] {
             return new httplib::ThreadPool(options.workers, options.workers, options.queued_connections);
@@ -214,11 +222,24 @@ struct HttpServer::Impl
             if (response.body.empty()) error_response(response, response.status, "Request failed");
         });
         server.Get("/health", [this](const httplib::Request &, httplib::Response &response) {
-            const auto health = session.health();
+            auto health = sessions.front()->health();
+            for (std::size_t index = 1; index < sessions.size(); ++index)
+            {
+                const auto other = sessions[index]->health();
+                health.ready = health.ready && other.ready;
+                health.asr_ready = health.asr_ready || other.asr_ready;
+                health.tts_ready = health.tts_ready || other.tts_ready;
+                if (other.busy) health.status = other.status;
+            }
+            const auto state = inference_queue.state();
             json_response(response, health.ready ? 200 : 503,
                 {{"ready", Value(health.ready)}, {"asr_ready", Value(health.asr_ready)},
-                 {"tts_ready", Value(health.tts_ready)}, {"busy", Value(health.busy)},
-                 {"backend", Value(health.backend)}, {"status", Value(health.status)}});
+                 {"tts_ready", Value(health.tts_ready)}, {"busy", Value(state.active != 0)},
+                 {"backend", Value(health.backend)}, {"status", Value(health.status)},
+                 {"inference_slots", Value(static_cast<double>(sessions.size()))},
+                 {"inference_active", Value(static_cast<double>(state.active))},
+                 {"inference_queued", Value(static_cast<double>(state.queued))},
+                 {"inference_queue_capacity", Value(static_cast<double>(options.inference_queue))}});
         });
         server.Post("/v1/asr", [this](const httplib::Request &request, httplib::Response &response) {
             transcribe(request, response);
@@ -226,6 +247,41 @@ struct HttpServer::Impl
         server.Post("/v1/tts", [this](const httplib::Request &request, httplib::Response &response) {
             synthesize(request, response);
         });
+    }
+
+    InferenceQueue::Lease admit(const httplib::Request &request, httplib::Response &response)
+    {
+        using Outcome = InferenceQueue::Outcome;
+        const auto start = Clock::now();
+        Outcome outcome;
+        auto lease = inference_queue.acquire(request.is_connection_closed, outcome);
+        response.set_header("X-Voice-Queue-Ms", elapsed_ms(start));
+        switch (outcome)
+        {
+        case Outcome::Acquired:
+            response.set_header("X-Voice-Inference-Slot", std::to_string(lease.index() + 1));
+            break;
+        case Outcome::Full:
+            response.set_header("Retry-After", "1");
+            error_response(response, 503, "Inference queue is full");
+            break;
+        case Outcome::TimedOut:
+            response.set_header("Retry-After", "1");
+            error_response(response, 503, "Inference queue wait timed out");
+            break;
+        case Outcome::Stopped:
+            error_response(response, 503, "Server is stopping");
+            break;
+        case Outcome::Disconnected:
+            error_response(response, 503, "Client disconnected");
+            break;
+        }
+        return lease;
+    }
+
+    static std::string elapsed_ms(Clock::time_point start)
+    {
+        return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
     }
 
     httplib::Server::HandlerResponse authorize(const httplib::Request &request, httplib::Response &response)
@@ -246,6 +302,8 @@ struct HttpServer::Impl
         if (!origin.empty())
         {
             response.set_header("Access-Control-Allow-Origin", options.allowed_origin);
+            response.set_header("Access-Control-Expose-Headers",
+                                "X-Voice-Queue-Ms, X-Voice-Inference-Ms, X-Voice-Inference-Slot, Retry-After");
             response.set_header("Vary", "Origin");
         }
         if (request.method == "OPTIONS" && !origin.empty() &&
@@ -286,7 +344,14 @@ struct HttpServer::Impl
         }
         engine::Transcript transcript;
         std::string error;
-        switch (session.transcribe(std::span<const float>(pcm), transcript, &error))
+        auto lease = admit(request, response);
+        if (!lease) return;
+        const auto start = Clock::now();
+        const auto status = sessions[lease.index()]->transcribe(std::span<const float>(pcm), transcript, &error);
+        const auto inference_ms = elapsed_ms(start);
+        lease.reset();
+        response.set_header("X-Voice-Inference-Ms", inference_ms);
+        switch (status)
         {
         case TranscriptionStatus::InvalidAudio:
             error_response(response, 400, error.c_str());
@@ -336,7 +401,15 @@ struct HttpServer::Impl
         }
         audio::AudioBuffer audio;
         std::string error;
-        if (!session.synthesize(*text, audio, &error))
+        auto lease = admit(request, response);
+        if (!lease) return;
+        auto &session = *sessions[lease.index()];
+        const auto start = Clock::now();
+        const bool synthesized = session.synthesize(*text, audio, &error);
+        const auto inference_ms = elapsed_ms(start);
+        lease.reset();
+        response.set_header("X-Voice-Inference-Ms", inference_ms);
+        if (!synthesized)
         {
             if (session.ready()) error_response(response, 500, "TTS inference failed");
             else error_response(response, 503, "Inference session is unavailable");
@@ -356,7 +429,10 @@ struct HttpServer::Impl
 };
 
 HttpServer::HttpServer(InferenceSession &session, HttpOptions options)
-    : impl_(std::make_unique<Impl>(session, std::move(options))) {}
+    : HttpServer(std::vector<InferenceSession *>{&session}, std::move(options)) {}
+
+HttpServer::HttpServer(std::vector<InferenceSession *> sessions, HttpOptions options)
+    : impl_(std::make_unique<Impl>(std::move(sessions), std::move(options))) {}
 
 HttpServer::~HttpServer()
 {
@@ -375,8 +451,11 @@ bool HttpServer::bind(std::string *error)
     }
     if (impl.bound) return true;
     if (impl.options.host.empty() || impl.options.port < 1 || impl.options.port > 65535 ||
+        impl.sessions.empty() || impl.sessions.size() > impl.options.workers ||
         impl.options.workers < 1 || impl.options.workers > 8 ||
         impl.options.queued_connections < 1 || impl.options.queued_connections > 32 ||
+        impl.options.inference_queue > 4 || impl.options.inference_wait.count() < 1 ||
+        impl.options.inference_wait.count() > 120000 ||
         !valid_token(impl.options.bearer_token) ||
         (!loopback_host(impl.options.host) && impl.options.bearer_token.empty()))
     {
@@ -429,6 +508,7 @@ void HttpServer::stop()
         std::lock_guard lock(impl.lifecycle);
         impl.stopping.store(true);
     }
+    impl.inference_queue.stop();
     // cpp-httplib closes a bound socket atomically even before its accept loop starts.
     impl.server.stop();
 }

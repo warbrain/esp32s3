@@ -65,7 +65,8 @@ private:
     friend class AsrSession;
     friend class TtsSession;
     friend class AudioPreprocessor;
-    friend class HgtcrnSession;
+    friend class QwenChatSession;
+    friend class TargetSpeakerSeparator;
     void *module_handle() const noexcept;
     struct Impl;
     std::unique_ptr<Impl> impl_;

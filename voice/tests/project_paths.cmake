@@ -9,6 +9,7 @@ file(MAKE_DIRECTORY "${_project}/3rd_party/sdk" "${TEST_ROOT}/outside-sdk")
 set(PROJECT_SOURCE_DIR "${_project}")
 hmi_require_project_path("${_project}/3rd_party/sdk" "fixture SDK")
 hmi_require_project_path("3rd_party/sdk" "relative fixture SDK")
+hmi_require_third_party_path("3rd_party/sdk" "relative bundled SDK")
 hmi_require_project_path("${_project}/build/future-output" "future output")
 hmi_require_build_path("${_project}/build" "fixture build")
 hmi_require_build_path("build/ninja/future-output" "relative nested build")
@@ -55,6 +56,15 @@ check_rejected_output_override(CMAKE_COMPILE_PDB_OUTPUT_DIRECTORY "${_project}/s
   "must stay inside the project build directory")
 check_rejected_output_override(CMAKE_LIBRARY_OUTPUT_DIRECTORY "$<IF:$<CONFIG:Debug>,lib,other>"
   "unsupported generator expression")
+
+set(_check "${TEST_ROOT}/reject-build-sdk.cmake")
+file(WRITE "${_check}"
+  "set(PROJECT_SOURCE_DIR [==[${_project}]==])\ninclude([==[${CMAKE_CURRENT_LIST_DIR}/../cmake/ProjectPaths.cmake]==])\nhmi_require_third_party_path([==[build/copied-sdk]==] [==[fixture SDK]==])\n")
+execute_process(COMMAND "${CMAKE_COMMAND}" -P "${_check}"
+  RESULT_VARIABLE _result OUTPUT_VARIABLE _out ERROR_VARIABLE _error)
+if(_result EQUAL 0 OR NOT "${_out}${_error}" MATCHES "must stay inside the project 3rd_party directory")
+  message(FATAL_ERROR "A dependency source inside build/ was not rejected: ${_out}${_error}")
+endif()
 
 # An existing project-local vendor cache entry migrates without changing tuning.
 set(HMI_AUDIOCPP_SOURCE_ROOT "${_project}/3rd_party/audiocpp/source" CACHE PATH "fixture legacy source" FORCE)

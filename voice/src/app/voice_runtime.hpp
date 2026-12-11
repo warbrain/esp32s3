@@ -1,20 +1,31 @@
 #pragma once
 
-#include "intent/rule.hpp"
-#include "input/hotkey.hpp"
+#include "app/capture_hud.hpp"
+#include "app/local_assistant.hpp"
+#include "audio/stereo_spatial_beamformer.hpp"
 
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace hmi::base { class Logger; }
 
 namespace hmi::app
 {
-enum class VoiceMode { Desktop, BoardDictation };
+enum class SpeakerMode { Disabled, Enroll, Shadow };
+
+struct TargetSpeakerOptions
+{
+    bool enabled = false;
+    std::filesystem::path separator_model;
+    std::optional<float> min_score;
+    std::optional<float> min_margin;
+};
 
 struct VoiceOptions
 {
@@ -22,32 +33,50 @@ struct VoiceOptions
     int threads = 4;
     bool tts_enabled = false;
     bool tts_prewarm = true;
-    VoiceMode mode = VoiceMode::Desktop;
+    bool history_enabled = true;
+    std::filesystem::path audio_sample_directory; // Unique directory for this explicitly enabled run.
+    bool save_capture_samples = false;
+    bool save_asr_samples = false;
+    SpeakerMode speaker_mode = SpeakerMode::Disabled;
+    bool enroll_whisper_speaker = false;
+    bool replace_speaker_profile = false;
+    TargetSpeakerOptions target_speaker;
+    bool echo_cancel = false;
+    bool echo_shadow = false;
     bool allow_terminal_input = false;
-    double preview_interval_seconds = 1.0;
+    bool allow_wechat_input = false;
+    AssistantOptions assistant;
+    double preview_interval_seconds = 0.65;
     bool refine = true;
     int maximum_audio_seconds = 30;
     bool vad_enabled = true;
-    bool denoise_enabled = false;
-    // Default off: on 20 mm 16 kHz input the released masking_on_noisy model
-    // raised CER by 12.6 pp (see tools/se/RESULTS-hgtcrn.md in the firmware
-    // handoff). Re-enable only after real-device paired CER shows a win.
-    bool hgtcrn_enabled = false;
     float vad_threshold = 0.35f;
     std::filesystem::path asr_model;
+    std::filesystem::path asr_lora;
+    std::string tts_model_family = "qwen3_tts";
     std::filesystem::path tts_model;
+    std::filesystem::path tts_voxcpm2_reference_wav;
+    std::string tts_voxcpm2_style;
+    std::optional<double> tts_gain_db; // Fixed digital gain before board playback encoding.
     std::filesystem::path vad_model;
-    std::filesystem::path denoise_model;
-    std::filesystem::path hgtcrn_model;
-    std::filesystem::path rules_file;
-    input::Bindings hotkeys;
-    // Where the microphone lives. "local" is WASAPI, "esp32" is the board.
+    // Endpoint and transport for the board microphone.
     struct AudioSourceOptions
     {
-        std::string source = "local";
-        std::string esp32_host = "172.16.30.145";
-        int esp32_port = 5000;
+        bool use_quic = true;
+        int ble_relay_port = 5000;
         int volume = 70; // Board speaker volume, 0..100.
+        std::string quic_bind = "0.0.0.0";
+        std::string quic_mdns_host = "voice";
+        std::string quic_server_name; // Certificate identity, defaulting to the mDNS FQDN.
+        int quic_port = 5443;
+        std::string quic_certificate;
+        std::string quic_device_key;
+        bool quic_pcm16_uplink = false;
+        bool quic_adaptive_opus_jitter = true;
+        int quic_playback_rate_hz = 48000;
+        std::array<audio::MicrophoneCalibration, 2> stereo_calibration{};
+        bool capture_direction_diagnostics = false;
+        std::optional<audio::DirectionalMixCalibration> directional_mix;
     } audio_source;
 };
 
@@ -87,6 +116,17 @@ struct VoiceEvent
     std::string input_delivery; // Empty for legacy outcomes and actions without text delivery.
 };
 
+struct VoiceLinkCapture
+{
+    std::uint64_t request_id = 0;
+    std::uint64_t received_frames = 0;
+    std::uint64_t missing_frames = 0;
+    std::uint64_t concealed_frames = 0;
+    std::uint64_t decode_errors = 0;
+    std::uint64_t dma_overflows = 0;
+    bool end_report = false;
+};
+
 // Current transcription and readback state for the command-line service.
 struct VoiceSnapshot
 {
@@ -94,7 +134,11 @@ struct VoiceSnapshot
     bool engine_ready = false;
     bool model_ready = false;
     bool board_connected = false;
+    bool board_relay_connected = false;
+    bool speaker_finished = false;
+    bool speaker_succeeded = false;
     std::uint64_t transcription_request_id = 0;
+    VoiceLinkCapture link_capture;
     std::string status; // human readable: "ready", "loading model", "mic denied"...
     std::string last_transcript;
     float last_confidence = 0.0f;
@@ -111,7 +155,7 @@ struct VoiceSnapshot
     std::string tts_error;
 };
 
-// Orchestrates capture -> ASR -> rules -> actions, plus the TTS feedback path.
+// Orchestrates board capture, transcription, editor delivery, and readback.
 // Owns the worker threads; tick() dispatches on the caller's control thread.
 class VoiceRuntime
 {
@@ -121,15 +165,12 @@ public:
     VoiceRuntime(const VoiceRuntime &) = delete;
     VoiceRuntime &operator=(const VoiceRuntime &) = delete;
 
-    bool start(std::string *error);
     bool start(const VoiceOptions &options, std::string *error);
     void stop();
 
-    bool reload_rules(std::string *error);
-    std::string rules_path() const;
-
     void tick();
     VoiceSnapshot snapshot() const;
+    CaptureHudState capture_hud_state() const;
 
 private:
     struct Impl;

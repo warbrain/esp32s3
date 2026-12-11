@@ -1,5 +1,6 @@
 #include "engine/models/vibevoice_asr/session.h"
 
+#include "engine/framework/assets/bundled_assets.h"
 #include "engine/framework/audio/chunking.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/debug/trace.h"
@@ -70,7 +71,7 @@ void validate_weight_storage(assets::TensorStorageType storage_type, const char 
 }
 
 std::filesystem::path default_vad_model_path() {
-    return std::filesystem::path("assets") / "framework" / "models" / "silero_vad";
+    return engine::assets::resolve_bundled_asset(std::filesystem::path("assets") / "framework" / "models" / "silero_vad");
 }
 
 int64_t audio_frame_count(const runtime::AudioBuffer & audio) {
@@ -685,7 +686,7 @@ runtime::TaskResult VibeVoiceASRSession::run_offline_request(const runtime::Task
             chunks.front().source_span,
             chunks.front().keep_span,
             audio.sample_rate,
-            assets_->processor.audio_processor.sample_rate);
+            audio.sample_rate);
         return adjusted;
     }
     runtime::TaskResult merged;
@@ -711,7 +712,7 @@ runtime::TaskResult VibeVoiceASRSession::run_offline_request(const runtime::Task
             chunk.source_span,
             chunk.keep_span,
             audio.sample_rate,
-            assets_->processor.audio_processor.sample_rate);
+            audio.sample_rate);
     }
     if (merged.text_output.has_value()) {
         merged.text_output->text = text.str();
@@ -1327,8 +1328,8 @@ runtime::TaskResult VibeVoiceASRSession::run_single(const VibeVoiceASRRequest & 
     result.text_output = runtime::Transcript{decoded.text, request.language};
     for (const auto & segment : decoded.segments) {
         runtime::SpeechSegment speech_segment;
-        speech_segment.span.start_sample = static_cast<int64_t>(segment.start_time * audio.sample_rate);
-        speech_segment.span.end_sample = static_cast<int64_t>(segment.end_time * audio.sample_rate);
+        speech_segment.span.start_sample = static_cast<int64_t>(segment.start_time * request.audio.sample_rate);
+        speech_segment.span.end_sample = static_cast<int64_t>(segment.end_time * request.audio.sample_rate);
         speech_segment.text = segment.text;
         result.speech_segments.push_back(speech_segment);
         runtime::SpeakerTurn turn;

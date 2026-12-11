@@ -1,4 +1,5 @@
 #include "check.hpp"
+#include "app/capture_hud_layout.hpp"
 
 #include <array>
 #include <limits>
@@ -6,6 +7,140 @@
 // Exercise the production routing decision without starting a worker or sending input.
 #define VoiceRuntime DictationDecisionRuntime
 #include "../src/app/voice_runtime.cpp"
+
+HMI_TEST(speaker_pcm_omits_idle_time_and_keeps_a_short_onset_margin)
+{
+    std::vector<float> audio(320 * 10, 0.0f);
+    std::fill(audio.begin() + 320 * 3, audio.begin() + 320 * 7, 0.025f);
+    const auto trimmed = hmi::app::speaker_trimmed_pcm(audio);
+    CHECK(trimmed.data() == audio.data() + 320 * 2);
+    CHECK(trimmed.size() == 320 * 5);
+    std::fill(audio.begin(), audio.end(), 0.00001f);
+    CHECK(hmi::app::speaker_trimmed_pcm(audio).empty());
+}
+
+HMI_TEST(target_speaker_requires_both_confidence_and_a_clear_lead)
+{
+    using hmi::app::select_target_track;
+    CHECK(select_target_track({0.44f, 0.83f}, 0.75f, 0.10f) == 1);
+    CHECK(select_target_track({0.90f, 0.70f}, 0.75f, 0.10f) == 0);
+    CHECK(!select_target_track({0.74f, 0.30f}, 0.75f, 0.10f));
+    CHECK(!select_target_track({0.83f, 0.82f}, 0.75f, 0.10f));
+    CHECK(!select_target_track({0.90f, std::numeric_limits<float>::quiet_NaN()}, 0.75f, 0.10f));
+}
+
+HMI_TEST(speaker_sample_requires_an_intact_automatic_board_recording)
+{
+    hmi::app::Recording recording;
+    hmi::net::Esp32Audio::CaptureStatistics link;
+    recording.board_vad_id = 5;
+    link.indexed = true;
+    link.have_final_status = true;
+    link.frames_received = 120;
+    CHECK(hmi::app::verified_speaker_clip(recording, link));
+    link.frames_missing = 1;
+    CHECK(!hmi::app::verified_speaker_clip(recording, link));
+    link.frames_missing = 0;
+    link.have_final_status = false;
+    CHECK(!hmi::app::verified_speaker_clip(recording, link));
+    link.have_final_status = true;
+    recording.board_vad_id.reset();
+    CHECK(!hmi::app::verified_speaker_clip(recording, link));
+}
+
+HMI_TEST(quiet_playback_reference_uses_ordinary_dictation_despite_a_board_gap)
+{
+    using hmi::app::Recording;
+    using hmi::audio::PlaybackEchoResult;
+    const hmi::audio::PlaybackEchoStatistics echo;
+    CHECK(hmi::app::echo_reference_discard(PlaybackEchoResult::QuietReference, false, echo) == Recording::Discard::None);
+    CHECK(hmi::app::echo_reference_discard(PlaybackEchoResult::Uncertain, true, echo) == Recording::Discard::EchoReference);
+    CHECK(hmi::app::echo_reference_discard(PlaybackEchoResult::Cancelled, false, echo) == Recording::Discard::EchoReference);
+}
+
+HMI_TEST(echo_alignment_accepts_a_fully_concealed_short_gap)
+{
+    hmi::net::Esp32Audio::CaptureStatistics link;
+    link.indexed = true;
+    link.have_final_status = true;
+    link.frames_received = 348;
+    link.frames_missing = link.frames_concealed = 6;
+    CHECK(hmi::app::echo_capture_timing_intact(link));
+    link.frames_missing = 7;
+    CHECK(!hmi::app::echo_capture_timing_intact(link));
+    link.frames_concealed = 7;
+    CHECK(!hmi::app::echo_capture_timing_intact(link));
+}
+
+HMI_TEST(confirmed_echo_uses_a_lower_speaker_threshold_only_with_little_playback_energy)
+{
+    using hmi::app::Recording;
+    using hmi::audio::PlaybackEchoResult;
+    hmi::audio::PlaybackEchoStatistics echo;
+    echo.validation_reduction = 0.077f;
+    CHECK(hmi::app::echo_speaker_matches(echo, 0.437f, 0.56f));
+    CHECK(!hmi::app::echo_speaker_matches(echo, 0.437f, std::nullopt));
+    CHECK(!hmi::app::echo_speaker_matches(echo, 0.68f, 0.91f));
+    echo.validation_reduction = 0.85f;
+    CHECK(!hmi::app::echo_speaker_matches(echo, 0.437f, 0.56f));
+    CHECK(hmi::app::echo_speaker_matches(echo, 0.68f, 0.56f));
+    echo.validation_reduction = 0.93f;
+    CHECK(hmi::app::echo_reference_discard(PlaybackEchoResult::Cancelled, true, echo) == Recording::Discard::EchoPlayback);
+}
+
+HMI_TEST(echo_activity_bound_uses_the_host_grant_and_reported_microphone_age)
+{
+    // First packet arrived 120 ms after granting 300 ms of retained microphone history.
+    CHECK(hmi::app::echo_activity_lookback(11200000, 10000000, 300) == 9600);
+    CHECK(hmi::app::echo_activity_lookback(11200000, 10000000, std::nullopt) == 24000);
+    CHECK(!hmi::app::echo_activity_lookback(10000000, 11200000, 300));
+    CHECK(!hmi::app::echo_activity_lookback(11200000, 0, 300));
+}
+
+HMI_TEST(echo_speaker_sections_do_not_release_an_unverified_tail)
+{
+    std::vector<float> sample(64000, 0.25f);
+    std::fill(sample.begin() + 32000, sample.end(), -0.6f);
+    const auto windows = hmi::app::echo_speaker_windows(sample);
+    CHECK(windows[0].size() == 32000 && windows[1].size() == 32000);
+    CHECK(windows[1].data() == sample.data() + windows[0].size());
+    std::vector<std::uint8_t> verified(sample.size());
+    std::fill_n(verified.begin(), windows[0].size(), std::uint8_t{1});
+    const auto packed = hmi::app::pack_verified_echo_audio(sample, verified);
+    CHECK(packed.size() == 32000 && packed.back() == 0.25f);
+    const auto short_clip = hmi::app::echo_speaker_windows(std::span(sample).first(40000));
+    CHECK(short_clip[0].size() == 40000 && short_clip[1].empty());
+}
+
+HMI_TEST(speaker_profile_round_trips_in_a_test_file_and_retains_the_previous_profile_on_failure)
+{
+    const auto path = std::filesystem::temp_directory_path() /
+        (L"voice-speaker-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+         std::to_wstring(std::chrono::steady_clock::now().time_since_epoch().count()) + L".bin");
+    struct Cleanup
+    {
+        const std::filesystem::path &path;
+        ~Cleanup() { std::error_code error; std::filesystem::remove(path, error); }
+    } cleanup{path};
+    hmi::engine::SpeakerProfile profile{"test-speaker-model", std::vector<float>(192, 0.0f)};
+    profile.embedding[3] = 1.0f;
+    hmi::engine::SpeakerProfile loaded;
+    std::string error;
+    CHECK(hmi::engine::load_speaker_profile(path, loaded, &error) == hmi::engine::SpeakerProfileStatus::Missing);
+    CHECK(hmi::engine::save_speaker_profile(path, profile, &error));
+    auto replacement = profile;
+    replacement.embedding[3] = 0.0f;
+    replacement.embedding[4] = 1.0f;
+    CHECK(!hmi::engine::save_speaker_profile(path, replacement, &error));
+    CHECK(hmi::engine::load_speaker_profile(path, loaded, &error) == hmi::engine::SpeakerProfileStatus::Loaded);
+    CHECK(loaded.model_id == profile.model_id);
+    CHECK(loaded.embedding == profile.embedding);
+    CHECK(hmi::engine::save_speaker_profile(path, replacement, &error, true));
+    CHECK(hmi::engine::load_speaker_profile(path, loaded, &error) == hmi::engine::SpeakerProfileStatus::Loaded);
+    CHECK(loaded.embedding == replacement.embedding);
+    CHECK(hmi::engine::remove_speaker_profile(path, &error));
+    CHECK(hmi::engine::load_speaker_profile(path, loaded, &error) == hmi::engine::SpeakerProfileStatus::Missing);
+}
 #undef VoiceRuntime
 
 HMI_TEST(speech_wait_observes_fast_cancellation_that_already_finished_the_engine)
@@ -68,7 +203,7 @@ HMI_TEST(speech_wait_distinguishes_completion_and_cancellation_before_the_first_
     CHECK(observe() && busy && progress_calls == 1 && wait_calls == 1);
 }
 
-HMI_TEST(tts_preparation_requires_a_current_draft_and_is_requested_once_per_recording)
+HMI_TEST(tts_preparation_can_use_a_current_draft_and_is_requested_once_per_recording)
 {
     hmi::app::Recording recording;
     recording.started = true;
@@ -79,6 +214,20 @@ HMI_TEST(tts_preparation_requires_a_current_draft_and_is_requested_once_per_reco
     CHECK(!hmi::app::recording_allows_tts_preparation(recording, gate, true, true, true, events));
     CHECK(!hmi::app::recording_allows_tts_preparation(recording, gate, true, false, false, events));
     CHECK(hmi::app::recording_allows_tts_preparation(recording, gate, true, true, false, events));
+}
+
+HMI_TEST(tts_preparation_accepts_confirmed_host_speech_before_the_first_draft)
+{
+    hmi::app::Recording recording;
+    recording.started = true;
+    hmi::app::CaptureGate gate;
+    gate.phase = hmi::app::CaptureGate::Phase::Recording;
+
+    CHECK(hmi::app::recording_allows_tts_preparation(recording, gate, true, true, false, {}, true));
+    CHECK(!hmi::app::recording_allows_tts_preparation(recording, gate, true, false, false, {}, true));
+    CHECK(!hmi::app::recording_allows_tts_preparation(recording, gate, true, true, true, {}, true));
+    gate.stop_requested = true;
+    CHECK(!hmi::app::recording_allows_tts_preparation(recording, gate, true, true, false, {}, true));
 }
 
 HMI_TEST(tts_preparation_ignores_empty_invalid_and_final_recognition_events)
@@ -121,7 +270,7 @@ HMI_TEST(tts_preparation_stops_with_capture_release_limit_or_discard)
     CHECK(!hmi::app::recording_allows_tts_preparation(recording, gate, true, true, false, events));
     recording.limit_reached = false;
     for (const auto discard : {hmi::app::Recording::Discard::Overrun,
-                              hmi::app::Recording::Discard::Inference, hmi::app::Recording::Discard::Shortcut})
+                              hmi::app::Recording::Discard::Inference, hmi::app::Recording::Discard::BoardLink})
     {
         recording.discard = discard;
         CHECK(!hmi::app::recording_allows_tts_preparation(recording, gate, true, true, false, events));
@@ -144,6 +293,22 @@ HMI_TEST(recording_audio_gate_refines_quiet_recordings_with_a_current_published_
     recording.peak = 0.002942f;
     view.partial_revision = 2;
     CHECK(hmi::app::recording_audio_decision(recording, view) == Decision::RefineQuiet);
+}
+
+HMI_TEST(asr_final_normalization_keeps_peak_headroom_with_a_quiet_speech_gain_floor)
+{
+    std::vector<float> pcm(16000, 0.002f);
+    CHECK(hmi::app::asr_normalization_gain(pcm) == 4.0f);
+    CHECK(hmi::app::asr_normalization_gain(pcm, 8.0f) == 4.0f);
+    pcm.front() = -0.32f;
+    const float gain = hmi::app::asr_normalization_gain(pcm, 4.0f);
+    CHECK(gain > 3.0f && gain < 4.0f);
+    CHECK(std::abs(pcm.front() * gain) <= 1.0f);
+    pcm.front() = 1.0f;
+    CHECK(hmi::app::asr_normalization_gain(pcm, 4.0f) == 1.0f);
+
+    std::fill(pcm.begin(), pcm.end(), 0.0008f);
+    CHECK(hmi::app::asr_normalization_gain(pcm, 2.12f) == 2.12f);
 }
 
 HMI_TEST(recording_audio_gate_does_not_treat_prior_or_empty_text_as_a_current_draft)
@@ -264,6 +429,224 @@ HMI_TEST(recording_audio_gate_confident_vad_silence_requires_complete_evidence_a
     CHECK(hmi::app::recording_audio_decision(recording, view, nullptr, &frontend) == Decision::NoSpeech);
 }
 
+HMI_TEST(recording_audio_gate_requires_host_confirmation_for_automatic_board_input)
+{
+    using Decision = hmi::app::AudioGateDecision;
+    using BoardSpeech = hmi::app::AutomaticBoardSpeech;
+    hmi::app::Recording recording;
+    recording.board_vad_id = 1;
+    recording.frames = 32640;
+    recording.peak = 0.020172f;
+    recording.total_samples = recording.frames;
+    recording.total_sum_squares = 0.0015 * 0.0015 * recording.total_samples;
+    hmi::app::VoiceSnapshot view;
+    hmi::engine::AudioPreprocessorStatistics frontend;
+    frontend.ready = true;
+    frontend.vad_enabled = true;
+    frontend.finished = true;
+    frontend.input_frames = recording.frames;
+    frontend.vad_chunks = 63;
+    CHECK(hmi::app::recording_has_board_speech(recording));
+    CHECK(!hmi::app::has_confirmed_host_speech(frontend));
+    CHECK(hmi::app::recording_audio_decision(recording, view, nullptr, &frontend, BoardSpeech::Unconfirmed) ==
+        Decision::UnconfirmedBoardSpeech);
+    CHECK(!hmi::app::audio_requires_refinement(Decision::UnconfirmedBoardSpeech));
+
+    // A brief detector hit and a plausible draft can both occur without reliable speech.
+    frontend.speech_seen = true;
+    frontend.voiced_chunks = 1;
+    frontend.voiced_frames = 512;
+    view.transcript_final = false;
+    view.partial_revision = 1;
+    view.last_transcript = "自动转写草稿";
+    std::size_t draft_bytes = 0;
+    CHECK(!hmi::app::has_confirmed_host_speech(frontend));
+    CHECK(hmi::app::recording_audio_decision(recording, view, &draft_bytes, &frontend, BoardSpeech::Unconfirmed) ==
+        Decision::UnconfirmedBoardSpeech);
+    CHECK(draft_bytes == view.last_transcript.size());
+
+    frontend.voiced_chunks = 3;
+    frontend.voiced_frames = 1536;
+    frontend.max_vad_probability = 0.8f;
+    CHECK(hmi::app::has_confirmed_host_speech(frontend));
+    CHECK(hmi::app::recording_audio_decision(recording, view, nullptr, &frontend, BoardSpeech::Confirmed) ==
+        Decision::Refine);
+    recording.peak = 0.0001f;
+    CHECK(hmi::app::recording_audio_decision(recording, view, nullptr, &frontend, BoardSpeech::Confirmed) ==
+        Decision::RefineVad);
+    recording.peak = 0.0f;
+    CHECK(hmi::app::recording_audio_decision(recording, view, nullptr, &frontend, BoardSpeech::Confirmed) ==
+        Decision::Silent);
+    recording.frames = 320;
+    CHECK(hmi::app::recording_audio_decision(recording, view, nullptr, &frontend, BoardSpeech::Unconfirmed) ==
+        Decision::TooShort);
+}
+
+HMI_TEST(board_speech_confirmation_uses_enough_voiced_audio_from_a_working_host_detector)
+{
+    using Statistics = hmi::engine::AudioPreprocessorStatistics;
+    Statistics frontend;
+    frontend.ready = true;
+    frontend.vad_enabled = true;
+    frontend.speech_seen = true;
+    frontend.max_vad_probability = 0.55f;
+    frontend.voiced_frames = 1535;
+    CHECK(!hmi::app::has_confirmed_host_speech(frontend));
+    frontend.voiced_frames = 1536;
+    CHECK(hmi::app::has_confirmed_host_speech(frontend));
+
+    for (const auto flag : {&Statistics::ready, &Statistics::vad_enabled, &Statistics::speech_seen,
+                            &Statistics::failed, &Statistics::raw_fallback})
+    {
+        auto invalid = frontend;
+        invalid.*flag = !(invalid.*flag);
+        CHECK(!hmi::app::has_confirmed_host_speech(invalid));
+    }
+}
+
+HMI_TEST(short_board_speech_requires_a_finished_capture_with_sustained_host_evidence)
+{
+    hmi::app::Recording recording;
+    recording.board_vad_id = 10;
+    recording.frames = recording.total_samples = 19200;
+    recording.peak = 0.087296f;
+    recording.total_sum_squares = 0.004 * 0.004 * recording.total_samples;
+
+    hmi::engine::AudioPreprocessorStatistics frontend;
+    frontend.ready = frontend.vad_enabled = frontend.speech_seen = frontend.finished = true;
+    frontend.input_frames = recording.frames;
+    frontend.voiced_frames = 1024;
+    frontend.voiced_chunks = 2;
+    frontend.uncertain_chunks = 3;
+    frontend.max_vad_probability = 0.521424f;
+    using hmi::app::has_confirmed_short_board_speech;
+    CHECK(!hmi::app::has_confirmed_host_speech(frontend));
+    CHECK(has_confirmed_short_board_speech(recording, frontend));
+
+    auto incomplete = frontend;
+    incomplete.finished = false;
+    CHECK(!has_confirmed_short_board_speech(recording, incomplete));
+    incomplete.finished = true;
+    --incomplete.input_frames;
+    CHECK(!has_confirmed_short_board_speech(recording, incomplete));
+
+    auto impulse = frontend;
+    impulse.voiced_frames = 512;
+    impulse.voiced_chunks = 1;
+    impulse.max_vad_probability = 0.85f;
+    CHECK(!has_confirmed_short_board_speech(recording, impulse));
+    auto noise = frontend;
+    noise.uncertain_chunks = 2;
+    CHECK(!has_confirmed_short_board_speech(recording, noise));
+    noise = frontend;
+    noise.speech_seen = false;
+    noise.voiced_frames = noise.voiced_chunks = 0;
+    CHECK(!has_confirmed_short_board_speech(recording, noise));
+
+    auto quiet = recording;
+    quiet.total_sum_squares = 0;
+    CHECK(!has_confirmed_short_board_speech(quiet, frontend));
+    quiet = recording;
+    quiet.echo_cancelled = true;
+    CHECK(!has_confirmed_short_board_speech(quiet, frontend));
+
+    auto longer = frontend;
+    longer.input_frames = recording.frames = recording.total_samples = 32001;
+    CHECK(!has_confirmed_short_board_speech(recording, longer));
+}
+
+HMI_TEST(board_speech_rechecks_only_quiet_uncertain_audio_and_needs_strong_confirmation)
+{
+    hmi::app::Recording recording;
+    recording.frames = 25280;
+    recording.peak = 0.02f;
+    recording.total_samples = recording.frames;
+    recording.total_sum_squares = 0.0024 * 0.0024 * recording.total_samples;
+    hmi::engine::AudioPreprocessorStatistics frontend;
+    frontend.ready = frontend.vad_enabled = frontend.finished = true;
+    frontend.input_frames = recording.frames;
+    frontend.speech_seen = true;
+    frontend.voiced_frames = 1536;
+    frontend.max_vad_probability = 0.429f;
+    CHECK(!hmi::app::has_confirmed_host_speech(frontend));
+    CHECK(hmi::app::quiet_board_speech_recheck_gain(recording, frontend) == 1.0f);
+    frontend.uncertain_chunks = 12;
+    CHECK(hmi::app::quiet_board_speech_recheck_gain(recording, frontend) == 4.0f);
+    frontend.voiced_frames = 4096;
+    CHECK(hmi::app::has_confirmed_host_speech(frontend));
+    CHECK(!hmi::app::has_confirmed_quiet_board_speech(frontend));
+    frontend.max_vad_probability = 0.7f;
+    CHECK(hmi::app::has_confirmed_quiet_board_speech(frontend));
+    frontend.input_frames = 50000;
+    CHECK(!hmi::app::has_confirmed_quiet_board_speech(frontend));
+
+    // An 860 ms field capture generated unrelated text after this short VAD spike.
+    recording.frames = 13760;
+    recording.total_samples = recording.frames;
+    recording.total_sum_squares = 0.001357 * 0.001357 * recording.total_samples;
+    frontend.input_frames = 13760;
+    frontend.max_vad_probability = 0.363f;
+    CHECK(hmi::app::quiet_board_speech_recheck_gain(recording, frontend) == 1.0f);
+    frontend.voiced_frames = 3584;
+    frontend.max_vad_probability = 0.891f;
+    CHECK(!hmi::app::has_confirmed_quiet_board_speech(frontend));
+}
+
+HMI_TEST(board_speech_rechecks_higher_levels_only_with_raw_evidence_and_peak_headroom)
+{
+    hmi::app::Recording recording;
+    recording.frames = recording.total_samples = 67520;
+    recording.peak = 0.4f;
+    recording.total_sum_squares = 0.00472 * 0.00472 * recording.total_samples;
+    hmi::engine::AudioPreprocessorStatistics frontend;
+    frontend.ready = frontend.vad_enabled = frontend.finished = true;
+    frontend.input_frames = recording.frames;
+    frontend.max_vad_probability = 0.259f;
+    frontend.uncertain_chunks = 4;
+    const float gain = hmi::app::quiet_board_speech_recheck_gain(recording, frontend);
+    CHECK(gain > 2.47f && gain < 2.48f);
+    CHECK(recording.peak * gain <= 1.0f);
+    CHECK(!hmi::app::has_confirmed_quiet_board_speech(frontend));
+
+    frontend.max_vad_probability = 0.199f;
+    CHECK(hmi::app::quiet_board_speech_recheck_gain(recording, frontend) == 1.0f);
+    frontend.max_vad_probability = 0.259f;
+    frontend.uncertain_chunks = 3;
+    CHECK(hmi::app::quiet_board_speech_recheck_gain(recording, frontend) == 1.0f);
+    frontend.uncertain_chunks = 4;
+    recording.total_sum_squares = 0.0066 * 0.0066 * recording.total_samples;
+    CHECK(hmi::app::quiet_board_speech_recheck_gain(recording, frontend) == 1.0f);
+
+    recording.peak = 0.072225f;
+    frontend.uncertain_chunks = 13;
+    const float repeated_evidence_gain = hmi::app::quiet_board_speech_recheck_gain(recording, frontend);
+    CHECK(repeated_evidence_gain > 2.11f && repeated_evidence_gain < 2.13f);
+    CHECK(recording.peak * repeated_evidence_gain <= 1.0f);
+    CHECK(!hmi::app::has_confirmed_quiet_board_speech(frontend));
+
+    recording.echo_cancelled = true;
+    CHECK(hmi::app::quiet_board_speech_recheck_gain(recording, frontend) == 1.0f);
+    recording.echo_cancelled = false;
+    frontend.max_vad_probability = 0.249f;
+    CHECK(hmi::app::quiet_board_speech_recheck_gain(recording, frontend) == 1.0f);
+    frontend.max_vad_probability = 0.259f;
+    recording.total_sum_squares = 0.0071 * 0.0071 * recording.total_samples;
+    CHECK(hmi::app::quiet_board_speech_recheck_gain(recording, frontend) == 1.0f);
+}
+
+HMI_TEST(echo_cancelled_audio_uses_host_speech_evidence_even_if_the_watch_triggered)
+{
+    hmi::app::Recording recording;
+    recording.board_vad_id = 1;
+    recording.frames = 24000;
+    recording.peak = 0.05f;
+    recording.total_samples = recording.frames;
+    recording.total_sum_squares = 0.0001 * recording.total_samples;
+    CHECK(hmi::app::recording_has_board_speech(recording));
+    recording.echo_cancelled = true;
+    CHECK(!hmi::app::recording_has_board_speech(recording));
+}
+
 HMI_TEST(recording_audio_gate_uncertain_or_short_vad_preserves_quiet_speech_for_final_recognition)
 {
     using Decision = hmi::app::AudioGateDecision;
@@ -334,10 +717,10 @@ HMI_TEST(recording_vad_silence_does_not_release_the_capture_gate)
     frontend.vad_chunks = 32;
     CHECK(hmi::app::recording_audio_decision(recording, view, nullptr, &frontend) ==
         hmi::app::AudioGateDecision::NoSpeech);
-    CHECK(gate.update(hmi::input::HotkeyEvent::HoldBegin) == hmi::app::CaptureGate::Request::None);
+    CHECK(gate.update(hmi::app::CaptureEvent::HoldBegin) == hmi::app::CaptureGate::Request::None);
     CHECK(recording.started && !recording.ended && !gate.stop_requested);
     CHECK(gate.phase == hmi::app::CaptureGate::Phase::Recording);
-    CHECK(gate.update(hmi::input::HotkeyEvent::HoldEnd) == hmi::app::CaptureGate::Request::Stop);
+    CHECK(gate.update(hmi::app::CaptureEvent::HoldEnd) == hmi::app::CaptureGate::Request::Stop);
 }
 
 namespace
@@ -372,6 +755,34 @@ struct RecordingReplayFixture
 };
 }
 
+HMI_TEST(quic_archive_policy_keeps_a_complete_sixty_second_prefix)
+{
+    using hmi::app::quic_archive_policy;
+    hmi::net::Esp32Audio::CaptureStatistics link;
+    link.have_final_status = true;
+    link.frames_offered = 3004;
+    link.frames_received = 3004;
+
+    auto policy = quic_archive_policy(link, 960000);
+    CHECK(!policy.recover_tail && !policy.incomplete_without_archive);
+
+    link.frames_received -= 1;
+    link.frames_plc_concealed = 1;
+    policy = quic_archive_policy(link, 960000);
+    CHECK(!policy.recover_tail && policy.incomplete_without_archive);
+
+    link.frames_plc_concealed = 0;
+    link.have_final_status = false;
+    policy = quic_archive_policy(link, 960000);
+    CHECK(!policy.recover_tail && policy.incomplete_without_archive);
+
+    link.have_final_status = true;
+    link.frames_offered = 1504;
+    link.frames_received = 1504;
+    policy = quic_archive_policy(link, 480000);
+    CHECK(policy.recover_tail && policy.incomplete_without_archive);
+}
+
 HMI_TEST(recording_replay_refeeds_the_complete_current_buffer_without_previews)
 {
     RecordingReplayFixture session;
@@ -385,6 +796,11 @@ HMI_TEST(recording_replay_refeeds_the_complete_current_buffer_without_previews)
     CHECK(hmi::app::replay_recording_audio(session, recording, 100, 72, &error, [] { return false; }));
     CHECK(session.audio == recording && session.request_id == 72);
     CHECK(session.chunks == std::vector<std::size_t>{recording.size()});
+
+    std::vector<float> long_recording(960000, 0.125f);
+    long_recording.back() = -0.5f;
+    CHECK(hmi::app::replay_recording_audio(session, long_recording, 16000, 73, &error, [] { return false; }));
+    CHECK(session.audio == long_recording && session.request_id == 73 && !session.preview_requested);
 }
 
 HMI_TEST(recording_replay_validates_bounds_and_stops_on_cancellation_or_session_failure)
@@ -394,7 +810,7 @@ HMI_TEST(recording_replay_validates_bounds_and_stops_on_cancellation_or_session_
     RecordingReplayFixture invalid;
     CHECK(!hmi::app::replay_recording_audio(invalid, {}, 3, 1, &error, [] { return false; }));
     CHECK(!hmi::app::replay_recording_audio(invalid, recording, 0, 1, &error, [] { return false; }));
-    CHECK(!hmi::app::replay_recording_audio(invalid, std::vector<float>(480001), 3, 1,
+    CHECK(!hmi::app::replay_recording_audio(invalid, std::vector<float>(960001), 3, 1,
         &error, [] { return false; }));
     CHECK(invalid.resets == 0 && invalid.begins == 0 && invalid.pushes == 0);
     RecordingReplayFixture cancelled;
@@ -410,6 +826,55 @@ HMI_TEST(recording_replay_validates_bounds_and_stops_on_cancellation_or_session_
     failed.begin_ok = false;
     CHECK(!hmi::app::replay_recording_audio(failed, recording, 3, 4, &error, [] { return false; }));
     CHECK(failed.audio.empty() && failed.pushes == 2);
+}
+
+HMI_TEST(recovered_capture_partitions_the_complete_timeline_at_a_quiet_boundary)
+{
+    constexpr std::size_t limit = 30 * 16000;
+    constexpr std::size_t quiet_end = limit - 3200;
+    std::vector<float> audio(1751 * 320, 0.25f);
+    std::fill_n(audio.begin() + quiet_end - 320, 320, 0.001f);
+    const std::span<const float> pcm(audio);
+    const auto cut = hmi::app::archive_window_boundary(pcm, limit);
+    CHECK(cut == quiet_end);
+    CHECK(cut + hmi::app::archive_window_boundary(pcm.subspan(cut), limit) == pcm.size());
+    CHECK(hmi::app::archive_window_boundary(pcm, 30) == 30);
+    CHECK(hmi::app::archive_window_boundary({}, limit) == 0);
+}
+
+HMI_TEST(recovered_windows_trim_confirmed_silence_without_removing_uncertain_quiet_speech)
+{
+    const std::vector<float> pcm(16000, 0.0005f);
+    hmi::engine::AudioPreprocessorStatistics vad;
+    vad.ready = vad.finished = vad.vad_enabled = true;
+    vad.input_frames = vad.output_frames = pcm.size();
+    vad.vad_chunks = 20;
+    CHECK(hmi::app::archive_window_final_frames(vad, pcm, false) == 0);
+    vad.uncertain_chunks = 1;
+    CHECK(hmi::app::archive_window_final_frames(vad, pcm, false) == pcm.size());
+    vad.speech_seen = true;
+    vad.last_possible_speech_end = 6400;
+    CHECK(hmi::app::archive_window_final_frames(vad, pcm, false) == 9600);
+    CHECK(hmi::app::archive_window_final_frames(vad, pcm, true) == pcm.size());
+    vad.failed = true;
+    CHECK(hmi::app::archive_window_final_frames(vad, pcm, false) == pcm.size());
+    const std::array<float, 320> silent{};
+    CHECK(hmi::app::archive_window_final_frames({}, silent, false) == 0);
+}
+
+HMI_TEST(archived_asr_sample_keeps_the_recognized_window_order_and_capture_bound)
+{
+    const std::array normalized{0.25f, 0.5f};
+    const std::array selected{0.75f, 1.0f};
+    constexpr std::size_t limit = 3;
+    std::vector<float> sample;
+    hmi::app::store_asr_sample_frames(sample, normalized, limit, true);
+    hmi::app::store_asr_sample_frames(sample, selected, limit, true);
+    CHECK((sample == std::vector<float>{0.25f, 0.5f, 0.75f}));
+    hmi::app::store_asr_sample_frames(sample, selected, limit, true);
+    CHECK((sample == std::vector<float>{0.25f, 0.5f, 0.75f}));
+    hmi::app::store_asr_sample_frames(sample, selected, limit, false);
+    CHECK((sample == std::vector<float>{0.75f, 1.0f}));
 }
 
 HMI_TEST(preview_publication_timing_ignores_empty_and_unpublished_candidates)
@@ -473,6 +938,167 @@ HMI_TEST(recording_release_stops_new_previews_before_the_device_finishes_closing
     CHECK(!hmi::app::recording_allows_preview(recording, gate, true));
 }
 
+HMI_TEST(board_preview_backlog_allows_only_the_first_attempt_under_pressure)
+{
+    using namespace hmi::app;
+    Recording recording;
+    CHECK(!defer_board_preview(recording, 6400));
+    recording.preview_started = true;
+    recording.dictation_preview.publish(clean_dictation("嗯。"));
+    CHECK(recording.dictation_preview.latest().empty());
+    CHECK(defer_board_preview(recording, 3200));
+    CHECK(!defer_board_preview(recording, 3199));
+    recording.dictation_preview.publish("首段");
+    CHECK(defer_board_preview(recording, 3200));
+}
+
+HMI_TEST(capture_hud_reports_the_current_recording_and_recognition_phase)
+{
+    using namespace hmi::app;
+    Recording recording;
+    recording.started = true;
+    recording.last_audio_at_ms = 1000;
+    recording.live_target.native_window = 1;
+    CaptureGate gate;
+    gate.phase = CaptureGate::Phase::Recording;
+    CHECK(capture_hud_phase(recording, gate, true, false, 1100) == CaptureHudPhase::Hidden);
+    recording.frames = 320;
+    CHECK(capture_hud_phase(recording, gate, true, false, 1100) == CaptureHudPhase::Hidden);
+    recording.dictation_preview.publish("误触发的草稿");
+    CHECK(capture_hud_phase(recording, gate, true, false, 1100) == CaptureHudPhase::Hidden);
+    CHECK(capture_hud_phase(recording, gate, false, false, 1100) == CaptureHudPhase::Hidden);
+    recording.dictation_preview = {};
+    recording.hud_speech_confirmed = true;
+    CHECK(capture_hud_phase(recording, gate, true, false, 1100) == CaptureHudPhase::Listening);
+    recording.preview_started = true;
+    CHECK(capture_hud_phase(recording, gate, true, false, 1100) == CaptureHudPhase::Recognizing);
+    recording.dictation_preview.publish("本次草稿");
+    CHECK(capture_hud_phase(recording, gate, true, false, 1100) == CaptureHudPhase::Streaming);
+    CHECK(capture_hud_phase(recording, gate, true, true, 1100) == CaptureHudPhase::CapturingForFinal);
+    CHECK(capture_hud_phase(recording, gate, true, false, 1400) == CaptureHudPhase::Hidden);
+
+    gate.stop_requested = true;
+    CHECK(capture_hud_phase(recording, gate, false, false, 1400) == CaptureHudPhase::Finalizing);
+    gate.finish(true);
+    CHECK(capture_hud_phase(recording, gate, false, true, 1500) == CaptureHudPhase::Finalizing);
+    recording.discard = Recording::Discard::BoardLink;
+    CHECK(capture_hud_phase(recording, gate, false, false, 1500) == CaptureHudPhase::Hidden);
+}
+
+HMI_TEST(capture_hud_prefers_the_caret_and_uses_a_waveform_for_unanchored_editors)
+{
+    using hmi::app::detail::capture_hud_placement;
+    const RECT work{0, 0, 1920, 1040};
+    const RECT app{200, 140, 1200, 880};
+    const RECT caret{300, 530, 301, 550};
+    const auto under_input = capture_hud_placement(caret, app, work, 96, true, true);
+    CHECK(under_input && under_input->show_text && under_input->position.x == caret.left &&
+        under_input->position.y == caret.bottom + 8);
+
+    const auto custom_editor = capture_hud_placement(std::nullopt, app, work, 96, true, true);
+    CHECK(custom_editor && !custom_editor->show_text &&
+        custom_editor->position.x == (app.left + app.right - custom_editor->size.cx) / 2 &&
+        custom_editor->position.y + custom_editor->size.cy == app.bottom - 8);
+
+    const auto maximized_editor = capture_hud_placement(work, work, work, 96, true, true);
+    CHECK(maximized_editor && !maximized_editor->show_text &&
+        maximized_editor->position.y + maximized_editor->size.cy == work.bottom - 8);
+    CHECK(!capture_hud_placement(std::nullopt, app, work, 96, false, true));
+    CHECK(!capture_hud_placement(work, work, work, 96, false, true));
+}
+
+HMI_TEST(capture_hud_docked_meter_fits_a_small_window_on_a_scaled_secondary_display)
+{
+    using hmi::app::detail::capture_hud_placement;
+    const RECT work{-1920, -80, 0, 1000};
+    const RECT app{-1200, 930, -920, 1010};
+    const auto meter = capture_hud_placement(std::nullopt, app, work, 144, true, false);
+    CHECK(meter && meter->slim && !meter->show_text && meter->size.cx == 256 && meter->size.cy == 42);
+    if (meter)
+    {
+        CHECK(meter->position.x == app.left + 12);
+        CHECK(meter->position.y + meter->size.cy == work.bottom - 12);
+    }
+    const RECT invisible{-300, 1010, -100, 1100};
+    CHECK(!capture_hud_placement(std::nullopt, invisible, work, 144, true, false));
+}
+
+HMI_TEST(capture_hud_shows_docked_preview_for_a_verified_window_without_editor_bounds)
+{
+    using hmi::app::detail::capture_hud_placement;
+    const RECT work{0, 0, 1920, 1040};
+    const RECT app{200, 140, 1200, 880};
+    const auto preview = capture_hud_placement(std::nullopt, app, work, 96, true, true, true);
+    CHECK(preview && preview->show_text && !preview->slim && preview->size.cy == 116);
+    if (preview)
+    {
+        CHECK(preview->position.x == (app.left + app.right - preview->size.cx) / 2);
+        CHECK(preview->position.y + preview->size.cy == app.bottom - 8);
+    }
+
+    const auto final = capture_hud_placement(std::nullopt, app, work, 96, false, true, true);
+    CHECK(final && final->show_text && final->size.cy == 84);
+    CHECK(!capture_hud_placement(std::nullopt, app, work, 96, false, false, true));
+
+    const RECT short_app{200, 140, 560, 220};
+    const auto compact = capture_hud_placement(std::nullopt, short_app, work, 96, true, true, true);
+    CHECK(compact && compact->slim && compact->show_text && compact->size.cy == 48);
+    const RECT narrow_app{200, 140, 460, 880};
+    const auto meter = capture_hud_placement(std::nullopt, narrow_app, work, 96, true, true, true);
+    CHECK(meter && !meter->show_text && meter->size.cy == 46);
+}
+
+HMI_TEST(capture_waveform_preserves_extrema_across_audio_callbacks)
+{
+    hmi::app::CaptureWaveform waveform;
+    hmi::app::CaptureHudState state;
+    std::array<float, 79> first;
+    first.fill(0.25f);
+    waveform.push(first);
+    waveform.snapshot(state);
+    CHECK(state.waveform_count == 0);
+
+    waveform.push(std::array{-0.75f, -0.25f});
+    waveform.snapshot(state);
+    CHECK(state.waveform_count == 1);
+    CHECK(state.waveform[0].minimum == -0.75f && state.waveform[0].maximum == 0.25f);
+
+    first.fill(-0.5f);
+    waveform.push(first);
+    waveform.snapshot(state);
+    CHECK(state.waveform_count == 2);
+    CHECK(state.waveform[1].minimum == -0.5f && state.waveform[1].maximum == -0.25f);
+}
+
+HMI_TEST(capture_waveform_keeps_only_the_latest_normalized_audio_buckets)
+{
+    hmi::app::CaptureWaveform waveform;
+    std::array<float, 80> samples;
+    for (std::size_t i = 0; i < hmi::app::capture_waveform_bins + 3; ++i)
+    {
+        samples.fill(static_cast<float>(i) / 100.0f);
+        waveform.push(samples);
+    }
+    hmi::app::CaptureHudState state;
+    waveform.snapshot(state);
+    CHECK(state.waveform_count == state.waveform.size());
+    for (std::size_t i = 0; i < state.waveform_count; ++i)
+    {
+        const auto expected = static_cast<float>(i + 3) / 100.0f;
+        CHECK(state.waveform[i].minimum == expected && state.waveform[i].maximum == expected);
+    }
+
+    samples.fill(std::numeric_limits<float>::quiet_NaN());
+    waveform.push(samples);
+    waveform.snapshot(state);
+    CHECK(state.waveform.back().minimum == 0.0f && state.waveform.back().maximum == 0.0f);
+    samples.front() = -2.0f;
+    samples.back() = 2.0f;
+    waveform.push(samples);
+    waveform.snapshot(state);
+    CHECK(state.waveform.back().minimum == -1.0f && state.waveform.back().maximum == 1.0f);
+}
+
 HMI_TEST(input_delivery_aggregation_preserves_uncertainty_and_transport_semantics)
 {
     using Delivery = hmi::action::InputDelivery;
@@ -514,14 +1140,18 @@ HMI_TEST(input_diagnostics_keep_unknown_values_null_and_report_font_without_a_ca
     const auto unknown = hmi::app::input_result_fields(input, 1);
     CHECK(std::get<std::string>(unknown.find("delivery")->data) == "delivered_unverified");
     CHECK(!std::get<bool>(unknown.find("verification_attempted")->data));
-    for (const auto *key : {"verification_before_ms", "verification_after_ms", "verification_reason", "control_class",
-                            "control_unicode", "font_name", "font_evidence", "modifiers"})
+    for (const auto *key : {"delivery_ms", "verification_before_ms", "verification_after_ms", "verification_reason",
+                            "focus_reason", "automation_control_type", "control_class", "control_unicode",
+                            "font_name", "font_evidence", "modifiers"})
         CHECK(std::holds_alternative<std::nullptr_t>(unknown.find(key)->data));
     input.delivery = hmi::action::InputDelivery::Verified;
     input.verification_attempted = true;
     input.verification_before_ms = 2.5;
     input.verification_after_ms = 3.5;
     input.verification_reason = "selection_edit_matched";
+    input.delivery_ms = 7.5;
+    input.focus_reason = "writable_native_edit";
+    input.automation_control_type = 50004;
     input.control_class = "RichEditD2DPT";
     input.control_unicode = 1;
     input.modifiers = 2;
@@ -532,6 +1162,9 @@ HMI_TEST(input_diagnostics_keep_unknown_values_null_and_report_font_without_a_ca
     CHECK(std::get<double>(known.find("modifiers")->data) == 2.0);
     CHECK(std::get<double>(known.find("verification_before_ms")->data) == 2.5);
     CHECK(std::get<double>(known.find("verification_after_ms")->data) == 3.5);
+    CHECK(std::get<double>(known.find("delivery_ms")->data) == 7.5);
+    CHECK(std::get<std::string>(known.find("focus_reason")->data) == input.focus_reason);
+    CHECK(std::get<double>(known.find("automation_control_type")->data) == 50004.0);
     CHECK(std::get<std::string>(known.find("font_name")->data) == input.font_name);
     CHECK(std::get<std::string>(known.find("font_evidence")->data) == "provider_report_only");
     CHECK(!known.find("font_problem") && !known.find("font_verified"));
@@ -546,6 +1179,7 @@ HMI_TEST(input_aggregation_keeps_mismatch_evidence_and_does_not_invent_complete_
     first.verification_before_ms = 2.0;
     first.verification_after_ms = -1.0;
     first.verification_reason = "observed_text_differs";
+    first.delivery_ms = 6.0;
     first.control_class = "Edit";
     first.control_unicode = 1;
     first.font_name = "First font";
@@ -570,13 +1204,20 @@ HMI_TEST(input_aggregation_keeps_mismatch_evidence_and_does_not_invent_complete_
     CHECK(total.control_class.empty() && total.font_name.empty() && total.control_unicode < 0);
     CHECK(total.modifiers == 3 && total.modifiers_observed && total.send_input_calls == 2);
     const auto fields = hmi::app::input_result_fields(total, 2);
+    CHECK(std::holds_alternative<std::nullptr_t>(fields.find("delivery_ms")->data));
     CHECK(std::holds_alternative<std::nullptr_t>(fields.find("verification_after_ms")->data));
     CHECK(std::holds_alternative<std::nullptr_t>(fields.find("font_name")->data));
 }
 
-HMI_TEST(dictation_unmatched_transcript_uses_one_caret_text_action)
+HMI_TEST(normalize_fullwidth_and_ascii_without_corrupting_chinese)
 {
-    auto rules = hmi::intent::default_rules();
+    CHECK(hmi::action::normalize("　ＡＢＣ１２３！　") == "abc123!");
+    CHECK(hmi::action::normalize(" \tOpen 计算器\r\n") == "open 计算器");
+    CHECK(hmi::action::normalize("　 \n").empty());
+}
+
+HMI_TEST(board_dictation_uses_one_caret_text_action)
+{
     hmi::app::Pending pending;
     pending.transcript.text = "  请帮我检查 Codex 的输入框 ＡＢＣ。  ";
     pending.transcript.confidence = -1.0f;
@@ -585,7 +1226,7 @@ HMI_TEST(dictation_unmatched_transcript_uses_one_caret_text_action)
     pending.target.native_window = 100;
     pending.target.process = "Codex.exe";
     pending.window = reinterpret_cast<HWND>(pending.target.native_window);
-    const auto job = hmi::app::transcript_job(rules, pending, 2000);
+    const auto job = hmi::app::transcript_job(pending, 2000);
     CHECK(job.event.rule == "Dictation");
     CHECK(job.event.transcript == pending.transcript.text);
     CHECK(job.event.confidence == -1.0f);
@@ -613,89 +1254,223 @@ HMI_TEST(dictation_unmatched_transcript_uses_one_caret_text_action)
     CHECK(inserted == pending.transcript.text);
 }
 
-HMI_TEST(dictation_keeps_matching_command_instead_of_typing_it)
+HMI_TEST(board_dictation_types_phrases_that_sound_like_commands)
 {
-    auto rules = hmi::intent::default_rules();
-    hmi::app::Pending pending;
-    pending.transcript.text = "打开计算器。";
-    pending.transcript.confidence = -1.0f;
-    const auto job = hmi::app::transcript_job(rules, pending, 2000);
-    CHECK(job.event.rule == "启动计算器");
-    CHECK(job.actions.size() == 1);
-    if (job.actions.size() != 1) return;
-    CHECK(job.actions[0].kind == "launch");
-    CHECK(job.actions[0].params.at("path") == "calc.exe");
-    CHECK(rules.rules.front().last_fired_ms == 2000);
-}
-
-HMI_TEST(board_dictation_types_final_text_without_running_command_rules)
-{
-    auto rules = hmi::intent::default_rules();
     hmi::app::Pending pending;
     pending.transcript = {"打开计算器。", true, -1.0f};
     pending.target.pid = 42;
     pending.target.native_focus = 101;
-    const auto job = hmi::app::transcript_job(rules, pending, 2000, hmi::app::VoiceMode::BoardDictation);
+    const auto job = hmi::app::transcript_job(pending, 2000);
     CHECK(job.target.native_focus == 101 && job.fallback_dictation);
     CHECK(job.actions.size() == 1);
     if (job.actions.size() != 1) return;
     CHECK(job.actions.front().kind == "text");
     CHECK(job.actions.front().params.at("text") == pending.transcript.text);
-    CHECK(rules.rules.front().last_fired_ms == 0);
 }
 
-HMI_TEST(dictation_ignores_blank_results_and_does_not_replace_empty_command_actions)
+HMI_TEST(board_dictation_dispatches_cleaned_text_and_keeps_empty_final_eligible_to_clear_a_draft)
 {
-    auto rules = hmi::intent::default_rules();
+    hmi::app::Pending pending;
+    pending.transcript = {"嗯，周五上午九点。", true, -1.0f};
+    const auto job = hmi::app::transcript_job(pending, 2000);
+    CHECK(job.event.transcript == "周五上午九点。");
+    CHECK(job.actions.size() == 1);
+    if (job.actions.size() == 1) CHECK(job.actions.front().params.at("text") == job.event.transcript);
+
+    pending.transcript.text = "嗯，呃。";
+    const auto empty = hmi::app::transcript_job(pending, 2000);
+    CHECK(empty.event.transcript.empty());
+    CHECK(empty.fallback_dictation);
+    CHECK(empty.actions.empty());
+}
+
+HMI_TEST(board_dictation_ignores_blank_results)
+{
     hmi::app::Pending pending;
     for (const std::string &text : {std::string{}, std::string(" \t\r\n　")})
     {
-        pending.transcript.text = text;
-        const auto job = hmi::app::transcript_job(rules, pending, 2000);
+        pending.transcript = {text, true, -1.0f};
+        const auto job = hmi::app::transcript_job(pending, 2000);
         CHECK(job.actions.empty());
         CHECK(job.event.rule.empty());
     }
-    pending.transcript.text = "打开计算器";
-    pending.transcript.confidence = -1.0f;
-    rules.rules.front().actions.clear();
-    const auto job = hmi::app::transcript_job(rules, pending, 2000);
-    CHECK(job.event.rule == "启动计算器");
-    CHECK(job.actions.empty());
 }
 
-HMI_TEST(dictation_does_not_type_commands_suppressed_by_cooldown_or_confidence)
-{
-    auto rules = hmi::intent::default_rules();
-    hmi::app::Pending pending;
-    pending.transcript.text = "打开计算器。";
-    pending.transcript.confidence = -1.0f;
-    const auto first = hmi::app::transcript_job(rules, pending, 2000);
-    CHECK(first.actions.size() == 1);
-    const auto cooldown = hmi::app::transcript_job(rules, pending, 2100);
-    CHECK(cooldown.actions.empty());
-    CHECK(cooldown.event.rule == "启动计算器");
-    CHECK(cooldown.event.detail.find("Command suppressed") != std::string::npos);
-    CHECK(rules.rules.front().last_fired_ms == 2000);
-
-    rules.rules.front().last_fired_ms = 0;
-    rules.rules.front().trigger.min_confidence = 0.8f;
-    pending.transcript.confidence = 0.2f;
-    const auto confidence = hmi::app::transcript_job(rules, pending, 3000);
-    CHECK(confidence.actions.empty());
-    CHECK(confidence.event.rule == "启动计算器");
-    CHECK(confidence.event.detail.find("Command suppressed") != std::string::npos);
-    CHECK(rules.rules.front().last_fired_ms == 0);
-
-    rules.rules.front().enabled = false;
-    const auto disabled = hmi::app::transcript_job(rules, pending, 3000);
-    CHECK(disabled.event.rule == "Dictation");
-    CHECK(disabled.actions.size() == 1);
-}
-
-HMI_TEST(capture_gate_only_opens_on_an_available_shortcut_and_closes_on_release)
+HMI_TEST(board_vad_status_waits_for_capture_and_output_to_finish)
 {
     using Gate = hmi::app::CaptureGate;
-    using Event = hmi::input::HotkeyEvent;
+    Gate gate;
+    CHECK(!hmi::app::board_capture_ready(gate, false));
+    gate.available = true;
+    CHECK(hmi::app::board_capture_ready(gate, false));
+    CHECK(!hmi::app::board_capture_ready(gate, true));
+    gate.requested = true;
+    CHECK(!hmi::app::board_capture_ready(gate, false));
+    gate.requested = false;
+    for (const auto phase : {Gate::Phase::Opening, Gate::Phase::Recording, Gate::Phase::Processing})
+    {
+        gate.phase = phase;
+        CHECK(!hmi::app::board_capture_ready(gate, false));
+    }
+    gate.finish();
+    CHECK(hmi::app::board_capture_ready(gate, false));
+}
+
+HMI_TEST(board_vad_protocol_accepts_unsigned_ids_and_scopes_start_and_end)
+{
+    using hmi::app::parse_board_vad_id;
+    CHECK(parse_board_vad_id("vad_start:0", "vad_start:") == std::uint32_t{0});
+    CHECK(parse_board_vad_id("vad_end:4294967295", "vad_end:") == std::uint32_t{4294967295});
+    CHECK(!parse_board_vad_id("vad_start:1", "vad_end:"));
+    CHECK(!parse_board_vad_id("vad_start:", "vad_start:"));
+    CHECK(!parse_board_vad_id("vad_start:-1", "vad_start:"));
+    CHECK(!parse_board_vad_id("vad_start:4294967296", "vad_start:"));
+    CHECK(!parse_board_vad_id("vad_start:1x", "vad_start:"));
+}
+
+HMI_TEST(board_barge_requires_playback_and_does_not_replace_pending_input)
+{
+    using hmi::app::board_barge_ready;
+    using Gate = hmi::app::CaptureGate;
+    Gate gate;
+    gate.available = true;
+    CHECK(board_barge_ready(gate, true, false, false, false));
+    CHECK(board_barge_ready(gate, true, false, true, true));
+    CHECK(!board_barge_ready(gate, false, false, true, true));
+    CHECK(!board_barge_ready(gate, true, true, false, false));
+    CHECK(!board_barge_ready(gate, true, true, true, true));
+    CHECK(!board_barge_ready(gate, true, false, true, false));
+    gate.requested = true;
+    CHECK(!board_barge_ready(gate, true, false, false, false));
+    gate.requested = false;
+    for (const auto phase : {Gate::Phase::Opening, Gate::Phase::Recording, Gate::Phase::Processing})
+    {
+        gate.phase = phase;
+        CHECK(!board_barge_ready(gate, true, false, true, true));
+    }
+    gate.phase = Gate::Phase::Idle;
+    gate.available = false;
+    CHECK(!board_barge_ready(gate, true, false, false, false));
+}
+
+HMI_TEST(board_barge_start_keeps_capture_id_and_assistant_mode)
+{
+    using hmi::app::CaptureIntent;
+    using hmi::app::interrupts_playback;
+    using hmi::app::parse_board_capture_start;
+    const auto barge = parse_board_capture_start("barge_start:12");
+    CHECK(barge && barge->id == 12 && barge->intent == CaptureIntent::BargeIn && interrupts_playback(barge->intent));
+    const auto assistant_barge = parse_board_capture_start("assistant_barge_start:4294967295");
+    CHECK(assistant_barge && assistant_barge->id == std::uint32_t{4294967295} &&
+        assistant_barge->intent == CaptureIntent::AssistantBargeIn && interrupts_playback(assistant_barge->intent));
+    const auto dictation = parse_board_capture_start("vad_start:2");
+    CHECK(dictation && dictation->id == 2 && dictation->intent == CaptureIntent::Dictation &&
+        !interrupts_playback(dictation->intent));
+    CHECK(!parse_board_capture_start("assistant_barge_start:-1"));
+    CHECK(!parse_board_capture_start("barge_start:3:x"));
+    CHECK(!parse_board_capture_start("vad_end:12"));
+}
+
+HMI_TEST(board_online_assistant_intent_is_distinct_from_local_and_dictation)
+{
+    using namespace hmi::app;
+    const auto online = parse_board_capture_start("online_assistant_start:42");
+    CHECK(online && online->id == 42 && uses_assistant(online->intent) && uses_online_assistant(online->intent));
+    const auto barge = parse_board_capture_start("online_assistant_barge_start:43");
+    CHECK(barge && barge->id == 43 && interrupts_playback(barge->intent) && uses_online_assistant(barge->intent));
+    const auto local = parse_board_capture_start("assistant_start:42");
+    CHECK(local && uses_assistant(local->intent) && !uses_online_assistant(local->intent));
+    CHECK(!uses_assistant(CaptureIntent::Dictation));
+}
+
+HMI_TEST(board_assistant_selection_uses_a_nonzero_id_and_bounded_index)
+{
+    using hmi::app::parse_assistant_selection;
+    const auto first = parse_assistant_selection("assistant_choice:4294967295:0");
+    CHECK(first && first->id == std::uint32_t{4294967295} && first->index == 0);
+    CHECK(!parse_assistant_selection("assistant_choice:0:1"));
+    CHECK(!parse_assistant_selection("assistant_choice:1:4"));
+    CHECK(!parse_assistant_selection("assistant_choice:1:0:1"));
+    CHECK(!parse_assistant_selection("assistant_choice:1:"));
+    CHECK(!parse_assistant_selection("assistant_start:1:0"));
+    using hmi::app::parse_assistant_control;
+    const auto reset = parse_assistant_control("assistant_reset2:1073741823");
+    CHECK(reset && reset->ticket == 1073741823 && !reset->choice);
+    const auto choice = parse_assistant_control("assistant_choice2:17:4294967295:3");
+    CHECK(choice && choice->ticket == 17 && choice->choice && choice->choice->id == UINT32_MAX &&
+        choice->choice->index == 3);
+    CHECK(!parse_assistant_control("assistant_reset2:0"));
+    CHECK(!parse_assistant_control("assistant_reset2:1073741824"));
+    CHECK(!parse_assistant_control("assistant_choice2:17:2:4"));
+    CHECK(!parse_assistant_control("assistant_choice2:17:2:0:1"));
+}
+
+HMI_TEST(board_vad_retry_replays_only_the_active_capture_grant)
+{
+    using hmi::app::BoardVadStart;
+    using hmi::app::board_vad_start;
+    using Gate = hmi::app::CaptureGate;
+    using Recording = hmi::app::Recording;
+    constexpr std::uint32_t current = 27;
+    Gate gate;
+    gate.available = true;
+    Recording recording;
+
+    CHECK(board_vad_start(current, std::nullopt, gate, recording) == BoardVadStart::New);
+    CHECK(board_vad_start(current, current, gate, recording) == BoardVadStart::ReplayRejection);
+    CHECK(board_vad_start(current + 1, current, gate, recording) == BoardVadStart::New);
+
+    recording.board_vad_id = current;
+    gate.phase = Gate::Phase::Opening;
+    CHECK(board_vad_start(current, current, gate, recording) == BoardVadStart::Pending);
+    gate.phase = Gate::Phase::Recording;
+    CHECK(board_vad_start(current, current, gate, recording) == BoardVadStart::ReplayGrant);
+
+    gate.stop_requested = true;
+    CHECK(board_vad_start(current, current, gate, recording) == BoardVadStart::ReplayRejection);
+    gate.stop_requested = false;
+    recording.discard = Recording::Discard::BoardTimeout;
+    CHECK(board_vad_start(current, current, gate, recording) == BoardVadStart::ReplayRejection);
+    recording.discard = Recording::Discard::None;
+    gate.phase = Gate::Phase::Processing;
+    CHECK(board_vad_start(current, current, gate, recording) == BoardVadStart::ReplayRejection);
+}
+
+HMI_TEST(board_wifi_grant_retry_is_bounded_and_stops_at_first_pcm)
+{
+    using namespace hmi::app;
+    CaptureGate gate;
+    gate.available = true;
+    gate.phase = CaptureGate::Phase::Recording;
+    Recording recording;
+    recording.started = true;
+    recording.board_vad_id = 27;
+    recording.started_at_ms = 1000;
+    recording.last_board_grant_ms = 1000;
+    CHECK(!wifi_grant_retry_due(gate, recording, 1100));
+
+    recording.board_grant_attempts = 1;
+    CHECK(!wifi_grant_retry_due(gate, recording, 1099));
+    CHECK(wifi_grant_retry_due(gate, recording, 1100));
+    CHECK(!wifi_grant_retry_due(gate, recording, 1600));
+    recording.board_grant_attempts = 4;
+    CHECK(!wifi_grant_retry_due(gate, recording, 1100));
+    recording.board_grant_attempts = 2;
+
+    recording.frames = 320;
+    CHECK(!wifi_grant_retry_due(gate, recording, 1100));
+    recording.frames = 0;
+    gate.stop_requested = true;
+    CHECK(!wifi_grant_retry_due(gate, recording, 1100));
+    gate.stop_requested = false;
+    gate.phase = CaptureGate::Phase::Processing;
+    CHECK(!wifi_grant_retry_due(gate, recording, 1100));
+}
+
+HMI_TEST(capture_gate_only_opens_when_available_and_closes_on_release)
+{
+    using Gate = hmi::app::CaptureGate;
+    using Event = hmi::app::CaptureEvent;
     Gate gate;
     CHECK(gate.phase == Gate::Phase::Idle);
     CHECK(gate.update(Event::HoldBegin) == Gate::Request::Rejected);
@@ -716,7 +1491,7 @@ HMI_TEST(capture_gate_only_opens_on_an_available_shortcut_and_closes_on_release)
 HMI_TEST(capture_gate_rejects_new_audio_during_inference_and_does_not_replay_a_held_key)
 {
     using Gate = hmi::app::CaptureGate;
-    using Event = hmi::input::HotkeyEvent;
+    using Event = hmi::app::CaptureEvent;
     Gate gate;
     gate.available = true;
     gate.finish(true);
@@ -869,21 +1644,37 @@ HMI_TEST(asr_drafts_replace_the_whole_preview_and_never_dispatch_external_action
     hmi::app::apply_preview(view, {"打开计算", false, -1.0f});
     hmi::app::apply_preview(view, {"打开计算器。", false, -1.0f});
     CHECK(view.last_transcript == "打开计算器。" && view.partial_revision == 2 && !view.transcript_final);
-    auto rules = hmi::intent::default_rules();
     hmi::app::Pending pending;
     pending.transcript = {view.last_transcript, false, -1.0f};
-    const auto draft = hmi::app::transcript_job(rules, pending, 2000);
+    const auto draft = hmi::app::transcript_job(pending, 2000);
     CHECK(draft.actions.empty());
     CHECK(draft.event.detail == "Draft transcription is display-only");
-    CHECK(rules.rules.front().last_fired_ms == 0);
     hmi::app::apply_preview(view, {"", false, -1.0f});
     CHECK(view.last_transcript.empty() && view.partial_revision == 3);
     hmi::app::apply_preview(view, {"ignored final event", true, -1.0f});
     CHECK(view.last_transcript.empty() && view.partial_revision == 3);
     pending.transcript.final = true;
-    const auto final = hmi::app::transcript_job(rules, pending, 2000);
-    CHECK(final.actions.size() == 1 && final.actions.front().kind == "launch");
-    CHECK(rules.rules.front().last_fired_ms == 2000);
+    const auto final = hmi::app::transcript_job(pending, 2000);
+    CHECK(final.actions.size() == 1 && final.actions.front().kind == "text");
+}
+
+HMI_TEST(asr_blank_preview_keeps_captions_without_confirming_quiet_audio)
+{
+    using namespace hmi::app;
+    Recording recording;
+    recording.frames = 16000;
+    recording.peak = kQuietPeakThreshold / 2.0f;
+    VoiceSnapshot view;
+    const hmi::engine::Transcript partial{"会议时间", false, -1.0f};
+    apply_preview(view, partial);
+    recording.dictation_preview.publish(partial.text);
+    CHECK(recording_audio_decision(recording, view) == AudioGateDecision::RefineQuiet);
+
+    const hmi::engine::Transcript blank{"", false, -1.0f};
+    apply_preview(view, blank);
+    CHECK(!recording.dictation_preview.publish(blank.text).has_value());
+    CHECK(recording.dictation_preview.latest() == partial.text);
+    CHECK(recording_audio_decision(recording, view) == AudioGateDecision::Quiet);
 }
 
 HMI_TEST(capture_limit_clips_only_the_excess_audio_and_keeps_the_full_segment)
@@ -953,7 +1744,7 @@ HMI_TEST(capture_limit_finalizes_retained_audio_without_dispatching_before_relea
     };
     CHECK(!hmi::app::bind_recording_release(recording, gate, hmi::app::CaptureGate::Request::None, 31000, resolve));
     CHECK(resolutions == 0 && recording.target.pid == 0);
-    const auto release = gate.update(hmi::input::HotkeyEvent::HoldEnd);
+    const auto release = gate.update(hmi::app::CaptureEvent::HoldEnd);
     CHECK(release == hmi::app::CaptureGate::Request::None);
     CHECK(hmi::app::bind_recording_release(recording, gate, release, 36000, resolve));
     CHECK(!hmi::app::release_pending(recording, gate, false));
@@ -967,7 +1758,38 @@ HMI_TEST(capture_limit_finalizes_retained_audio_without_dispatching_before_relea
     CHECK(session.finishes == 1);
 }
 
-HMI_TEST(capture_limit_toggle_release_and_shutdown_or_shortcut_failure_end_the_wait)
+HMI_TEST(board_capture_limit_binds_focus_and_allows_next_recording_without_ptt_up)
+{
+    hmi::app::Recording recording;
+    recording.started = recording.limit_reached = true;
+    hmi::app::CaptureGate gate;
+    gate.available = true;
+    CHECK(gate.update(hmi::app::CaptureEvent::HoldBegin) == hmi::app::CaptureGate::Request::Start);
+    gate.phase = hmi::app::CaptureGate::Phase::Recording;
+    CHECK(gate.update(hmi::app::CaptureEvent::Toggle) == hmi::app::CaptureGate::Request::None);
+    gate.stop_requested = true;
+    int resolutions = 0;
+    const auto resolve = [&] {
+        ++resolutions;
+        hmi::action::Target target;
+        target.pid = 42;
+        target.native_window = 100;
+        return target;
+    };
+    hmi::app::release_board_capture_at_limit(recording, gate, 31000, resolve);
+    CHECK(gate.stop_requested && !gate.held && !gate.toggled && !gate.requested);
+    CHECK(recording.released_at == 31000 && recording.target.pid == 42);
+    CHECK(recording.window == reinterpret_cast<HWND>(recording.target.native_window));
+    gate.finish(true);
+    CHECK(!hmi::app::release_pending(recording, gate, false));
+    const auto late_release = gate.update(hmi::app::CaptureEvent::HoldEnd);
+    CHECK(!hmi::app::bind_recording_release(recording, gate, late_release, 32000, resolve));
+    CHECK(resolutions == 1 && recording.released_at == 31000);
+    gate.finish();
+    CHECK(gate.update(hmi::app::CaptureEvent::HoldBegin) == hmi::app::CaptureGate::Request::Start);
+}
+
+HMI_TEST(capture_limit_toggle_release_and_shutdown_or_discard_end_the_wait)
 {
     hmi::app::Recording recording;
     recording.started = recording.limit_reached = true;
@@ -979,10 +1801,10 @@ HMI_TEST(capture_limit_toggle_release_and_shutdown_or_shortcut_failure_end_the_w
     gate.available = false;
     CHECK(!hmi::app::release_pending(recording, gate, false));
     gate.available = true;
-    recording.discard = hmi::app::Recording::Discard::Shortcut;
+    recording.discard = hmi::app::Recording::Discard::BoardLink;
     CHECK(!hmi::app::release_pending(recording, gate, false));
     recording.discard = hmi::app::Recording::Discard::None;
-    const auto release = gate.update(hmi::input::HotkeyEvent::Toggle);
+    const auto release = gate.update(hmi::app::CaptureEvent::Toggle);
     CHECK(hmi::app::bind_recording_release(recording, gate, release, 35000, [] { return hmi::action::Target{}; }));
     CHECK(!hmi::app::release_pending(recording, gate, false));
 }
@@ -1033,29 +1855,15 @@ HMI_TEST(removing_pending_speech_collects_only_removed_jobs_with_request_identit
     CHECK(removed.size() == 2 && jobs.size() == 1);
 }
 
-HMI_TEST(spoken_read_commands_route_to_tts_without_dictating_the_command)
-{
-    for (const auto &text : {"朗读", "请朗读。"})
-    {
-        auto rules = hmi::intent::default_rules();
-        hmi::app::Pending pending;
-        pending.transcript = {text, true, -1.0f};
-        const auto job = hmi::app::transcript_job(rules, pending, 10000);
-        CHECK(job.event.rule == "朗读");
-        CHECK(job.actions.size() == 1 && job.actions.front().kind == "speak");
-    }
-}
-
 HMI_TEST(final_dictation_queues_exact_text_input_then_independent_tts)
 {
-    auto rules = hmi::intent::default_rules();
     hmi::app::Pending pending;
     pending.transcript = {"你好，当前转写需要接入语音合成。", true, -1.0f};
     pending.released_at = 1000;
     pending.target.pid = 42;
     pending.asr_ms = 347.25;
     pending.request_id = 701;
-    const auto job = hmi::app::transcript_job(rules, pending, 2000);
+    const auto job = hmi::app::transcript_job(pending, 2000);
     CHECK(job.fallback_dictation);
     std::deque<hmi::app::ActionJob> jobs;
     CHECK(hmi::app::enqueue_transcript_actions(jobs, job, true, 7));
@@ -1092,45 +1900,51 @@ HMI_TEST(final_dictation_queues_exact_text_input_then_independent_tts)
     CHECK(jobs.size() == 1 && jobs.front().actions.front().kind == "text");
 }
 
-HMI_TEST(automatic_readback_requires_enabled_final_dictation_and_preserves_commands)
+HMI_TEST(live_draft_finalization_does_not_queue_duplicate_text_and_preserves_readback)
 {
-    auto rules = hmi::intent::default_rules();
+    hmi::app::Pending pending;
+    pending.transcript = {"终稿会修正草稿。", true, -1.0f};
+    pending.request_id = 902;
+    const auto final = hmi::app::transcript_job(pending, 1000);
+    std::deque<hmi::app::ActionJob> jobs;
+    CHECK(!hmi::app::enqueue_transcript_actions(jobs, final, false, 2, true));
+    CHECK(jobs.empty());
+    CHECK(hmi::app::enqueue_transcript_actions(jobs, final, true, 3, true));
+    CHECK(jobs.size() == 1);
+    if (jobs.size() != 1) return;
+    CHECK(jobs.front().automatic_readback && jobs.front().event.request_id == 902);
+    CHECK(jobs.front().actions.size() == 1 && jobs.front().actions.front().kind == "speak");
+}
+
+HMI_TEST(automatic_readback_requires_enabled_final_dictation)
+{
     hmi::app::Pending pending;
     pending.transcript = {"普通语句最终稿。", true, -1.0f};
     std::deque<hmi::app::ActionJob> jobs;
     CHECK(!hmi::app::enqueue_transcript_actions(jobs,
-        hmi::app::transcript_job(rules, pending, 1000), false, 1));
+        hmi::app::transcript_job(pending, 1000), false, 1));
     CHECK(jobs.size() == 1 && jobs.front().actions.front().kind == "text");
     jobs.clear();
     for (const auto &text : {"", "　\t", "普通草稿"})
     {
         pending.transcript = {text, false, -1.0f};
         CHECK(!hmi::app::enqueue_transcript_actions(jobs,
-            hmi::app::transcript_job(rules, pending, 1000), true, 2));
+            hmi::app::transcript_job(pending, 1000), true, 2));
         CHECK(jobs.empty());
     }
-    pending.transcript = {"朗读", true, -1.0f};
+    pending.transcript = {"嗯，呃。", true, -1.0f};
     CHECK(!hmi::app::enqueue_transcript_actions(jobs,
-        hmi::app::transcript_job(rules, pending, 1000), true, 3));
-    CHECK(jobs.size() == 1 && jobs.front().actions.size() == 1);
-    CHECK(jobs.front().actions.front().kind == "speak" && !jobs.front().automatic_readback);
-    jobs.clear();
-    rules = hmi::intent::default_rules();
-    rules.rules.front().name = "Dictation";
-    pending.transcript = {"打开计算器", true, -1.0f};
-    CHECK(!hmi::app::enqueue_transcript_actions(jobs,
-        hmi::app::transcript_job(rules, pending, 1000), true, 4));
-    CHECK(jobs.size() == 1 && jobs.front().actions.front().kind == "launch");
+        hmi::app::transcript_job(pending, 1000), true, 3));
+    CHECK(jobs.empty());
 }
 
 HMI_TEST(automatic_readback_keeps_text_when_only_one_queue_slot_remains)
 {
-    auto rules = hmi::intent::default_rules();
     hmi::app::Pending pending;
     pending.transcript = {"优先保留文字输入。", true, -1.0f};
     std::deque<hmi::app::ActionJob> jobs(15);
     CHECK(!hmi::app::enqueue_transcript_actions(jobs,
-        hmi::app::transcript_job(rules, pending, 1000), true, 5));
+        hmi::app::transcript_job(pending, 1000), true, 5));
     CHECK(jobs.size() == 16 && jobs.back().actions.front().kind == "text");
 }
 
@@ -1179,6 +1993,6 @@ HMI_TEST(recording_discard_outcomes_preserve_the_actual_failure_reason)
 {
     using Discard = hmi::app::Recording::Discard;
     CHECK(hmi::app::recording_discard_reason(Discard::Overrun) == "audio_overrun");
-    CHECK(hmi::app::recording_discard_reason(Discard::Shortcut) == "shortcut_unavailable");
+    CHECK(hmi::app::recording_discard_reason(Discard::BoardLink) == "board_disconnected");
     CHECK(hmi::app::recording_discard_reason(Discard::Inference) == "asr_failed");
 }

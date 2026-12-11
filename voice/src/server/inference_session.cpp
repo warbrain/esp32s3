@@ -1,6 +1,7 @@
 #include "server/inference_session.hpp"
 
 #include "app/voice_runtime.hpp"
+#include "engine/audio_duration.hpp"
 #include "engine/native_client.hpp"
 #include "engine/sdk_threads.hpp"
 #include "engine/tts_session.hpp"
@@ -160,12 +161,13 @@ bool InferenceSession::open(const app::VoiceOptions &options, std::string *error
         impl_->view = {};
     }
     if (options.threads < 1 || options.threads > 256 ||
-        options.maximum_audio_seconds < 1 || options.maximum_audio_seconds > 30 ||
+        options.maximum_audio_seconds < 1 || options.maximum_audio_seconds > engine::kMaximumAudioSeconds ||
         !std::isfinite(options.preview_interval_seconds) || options.preview_interval_seconds <= 0.0 ||
         options.preview_interval_seconds > 30.0)
     {
         return impl_->failed("Invalid configuration",
-            "Inference requires 1..256 threads, 1..30 seconds of audio, and a preview interval in (0, 30]", error);
+            "Inference requires 1..256 threads, 1.." + std::to_string(engine::kMaximumAudioSeconds) +
+                " seconds of audio, and a preview interval in (0, 30]", error);
     }
 
     try
@@ -187,12 +189,15 @@ bool InferenceSession::open(const app::VoiceOptions &options, std::string *error
         asr.refine = options.refine;
         asr.model_path = environment(L"HMI_ASR_MODEL", options.asr_model.empty() ?
             asr.model_path : utf8(options.asr_model));
+        asr.lora_path = options.asr_lora;
         engine::TtsConfig tts;
         tts.backend = backend;
         tts.threads = options.threads;
-        tts.model_path = environment(L"HMI_TTS_MODEL", options.tts_model.empty() ?
-            tts.model_path : utf8(options.tts_model));
-        tts.reference_wav = environment(L"HMI_TTS_REFERENCE_WAV", "");
+        tts.model_family = options.tts_model_family;
+        tts.model_path = environment(L"HMI_TTS_MODEL", utf8(options.tts_model));
+        tts.reference_wav = environment(L"HMI_TTS_REFERENCE_WAV", tts.model_family == "voxcpm2" ?
+            utf8(options.tts_voxcpm2_reference_wav) : std::string{});
+        if (tts.model_family == "voxcpm2") tts.instruction = options.tts_voxcpm2_style;
         impl_->asr_config = std::move(asr);
         impl_->tts_config = std::move(tts);
         impl_->opened.store(true);

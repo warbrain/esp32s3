@@ -15,6 +15,7 @@
 #include "engine/framework/sampling/torch_random.h"
 
 #include "engine/framework/core/constant_tensor_cache.h"
+#include "engine/framework/io/text.h"
 
 #include <ggml-backend.h>
 #include <ggml.h>
@@ -29,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -177,13 +179,6 @@ struct CodePredictorTiming {
     double graph_compute_ms = 0.0;
     double output_read_ms = 0.0;
 };
-
-std::string ascii_lower(std::string value) {
-    for (char & ch : value) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    return value;
-}
 
 template <typename Config>
 int64_t attention_head_dim(const Config & config) {
@@ -473,9 +468,9 @@ PromptEmbeddingState build_prompt_state(
     const auto tts_pad = row_at(tts_special, 2, config.hidden_size);
 
     std::vector<float> custom_voice_speaker_embed;
-    std::string language = ascii_lower(prefill.language);
+    std::string language = engine::io::lowercase_ascii(prefill.language);
     if (prefill.prompt_mode == VieNeuTalkerPromptMode::CustomVoice) {
-        const std::string speaker = ascii_lower(prefill.speaker);
+        const std::string speaker = engine::io::lowercase_ascii(prefill.speaker);
         const auto speaker_it = config.speaker_id.find(speaker);
         if (speaker_it == config.speaker_id.end()) {
             throw std::runtime_error("VieNeu-TTS custom voice unsupported speaker: " + prefill.speaker);
@@ -2050,7 +2045,8 @@ public:
     VieNeuTalkerCodes generate(
         const VieNeuTalkerPrefill & request,
         const VieNeuTTSGenerationOptions & options,
-        float repetition_penalty) {
+        float repetition_penalty,
+        const std::function<void(const std::vector<int32_t> &)> & on_frame = {}) {
         const auto total_start = Clock::now();
         const int64_t max_new_tokens = options.max_new_tokens;
         if (max_new_tokens <= 0 || max_new_tokens > generation_capacity_) {
@@ -2126,6 +2122,7 @@ public:
         uint64_t sample_call_index = 0;
         double processor_ms = 0.0;
         double code_predictor_ms = 0.0;
+        double frame_callback_ms = 0.0;
         double frame_embed_ms = 0.0;
         double cached_step_ms = 0.0;
         CodePredictorTiming code_predictor_timing;
@@ -2175,6 +2172,11 @@ public:
             code_predictor_timing.output_read_ms += predictor_timing.output_read_ms;
             out.generated_codes.codes.insert(out.generated_codes.codes.end(), frame.codes.begin(), frame.codes.end());
             ++out.generated_codes.frames;
+            if (on_frame) {
+                const auto callback_start = Clock::now();
+                on_frame(frame.codes);
+                frame_callback_ms += engine::debug::elapsed_ms(callback_start, Clock::now());
+            }
 
             if (weights_->assets().config.is_vieneu) {
                 const auto text_logits = code_predictor_graph_->read_text_logits();
@@ -2230,7 +2232,9 @@ public:
         debug::timing_log_scalar("vieneu_v3_turbo.talker.cached_step.graph.compute_ms", cached_step_timing.graph_compute_ms);
         debug::timing_log_scalar("vieneu_v3_turbo.talker.cached_step.output_read_ms", cached_step_timing.output_read_ms);
         debug::timing_log_scalar("vieneu_v3_turbo.talker.cached_step.kv_copy_ms", cached_step_timing.kv_copy_ms);
-        debug::timing_log_scalar("vieneu_v3_turbo.talker.total_ms", engine::debug::elapsed_ms(total_start, Clock::now()));
+        debug::timing_log_scalar(
+            "vieneu_v3_turbo.talker.total_ms",
+            engine::debug::elapsed_ms(total_start, Clock::now()) - frame_callback_ms);
         return out;
     }
 
@@ -2280,8 +2284,9 @@ VieNeuTalkerStepRuntime::~VieNeuTalkerStepRuntime() = default;
 VieNeuTalkerCodes VieNeuTalkerStepRuntime::generate(
     const VieNeuTalkerPrefill & prefill,
     const VieNeuTTSGenerationOptions & options,
-    float repetition_penalty) {
-    return impl_->generate(prefill, options, repetition_penalty);
+    float repetition_penalty,
+    const std::function<void(const std::vector<int32_t> &)> & on_frame) {
+    return impl_->generate(prefill, options, repetition_penalty, on_frame);
 }
 
 int64_t VieNeuTalkerStepRuntime::release_cached_step_graph() {

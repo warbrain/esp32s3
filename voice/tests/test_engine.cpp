@@ -26,9 +26,4 @@ HMI_TEST(engine_wrappers_reject_unopened_state)
     CHECK(!tts.speak("\xff"));
     CHECK(!tts.speak(" \n"));
     tts.stop(); tts.stop();
-    hmi::audio::AudioRenderer renderer;
-    CHECK(!renderer.play(audio, &error));
-    audio.samples = {0.0f}; audio.sample_rate = 0;
-    CHECK(!renderer.play(audio, &error));
-    renderer.stop(); renderer.stop();
 }

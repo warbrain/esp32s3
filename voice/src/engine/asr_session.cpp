@@ -1,4 +1,6 @@
 #include "engine/asr_session.hpp"
+#include "engine/audio_duration.hpp"
+#include "engine/asr_output_policy.hpp"
 #include "engine/sdk_library.hpp"
 #include "engine/sdk_session.hpp"
 #include "engine/sdk_threads.hpp"
@@ -11,7 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <limits>
+#include <string_view>
 #include <type_traits>
 #include <chrono>
 #include <utility>
@@ -31,24 +33,38 @@ struct PreviewSchedule
 {
     std::size_t interval_frames = 16000;
     std::size_t next_frames = 16000;
+    double compute_budget = 0.5;
+    bool awaiting_early_text = false;
 
-    void configure(double seconds)
+    void configure(const AsrConfig &config)
     {
         interval_frames = std::max<std::size_t>(1,
-            static_cast<std::size_t>(std::ceil(seconds * 16000.0)));
-        next_frames = interval_frames;
+            static_cast<std::size_t>(std::ceil(config.preview_interval_seconds * 16000.0)));
+        next_frames = config.first_preview_seconds > 0 ? std::max<std::size_t>(1,
+            static_cast<std::size_t>(std::ceil(config.first_preview_seconds * 16000.0))) : interval_frames;
+        compute_budget = config.preview_compute_budget;
+        awaiting_early_text = config.first_preview_seconds > 0.0;
     }
 
     bool due(std::size_t frames) const noexcept { return frames >= next_frames; }
 
-    void complete(std::size_t frames, double milliseconds)
+    void complete(std::size_t frames, double milliseconds, bool has_text)
     {
-        // Keep live drafts at the configured cadence. Only actual backend
-        // cost can delay them; a faster subsequent decode restores the cadence.
-        // Slow backends get twice their last compute duration of new audio.
-        const double adaptive_frames = std::ceil(std::max(0.0, milliseconds) * 32.0);
+        // Every draft decodes the whole prefix. Limit the time it can take away
+        // from draining incoming PCM and preparing finalization.
+        // A faster subsequent decode can restore the configured cadence.
+        constexpr double samples_per_millisecond = 16.0;
+        // Give an early readable draft one sooner confirmation. Later drafts
+        // return to the usual budget as decoding the prefix gets more costly.
+        const bool first_text = has_text && std::exchange(awaiting_early_text, false);
+        const double budget = first_text && frames <= 32000 && milliseconds <= 450.0
+            ? std::max(compute_budget, 1.0 / 3.0) : compute_budget;
+        const double adaptive_frames = std::ceil(
+            std::max(0.0, milliseconds) * samples_per_millisecond / budget);
         const auto delay = static_cast<std::size_t>(std::min(adaptive_frames, 16000.0 * 60.0));
-        next_frames = frames + std::max(interval_frames, delay);
+        // An empty early draft can retry at the regular threshold if the budget allows.
+        next_frames = frames < interval_frames && !has_text ? std::max(interval_frames, frames + delay) :
+            frames + std::max(interval_frames, delay);
     }
 };
 
@@ -95,11 +111,10 @@ bool start_prefix_stream(const PrefixApi &api, audiocpp_session *session,
     if (!api.check(api.request_set_audio(request.get(), nullptr, 0, 16000, 1),
                    "set ASR audio format", error)) return false;
     if (!config.language.empty() &&
-        !api.check(api.request_set_option(request.get(), "language", config.language.c_str()),
+        !api.check(api.request_set_option(request.get(), "language", detail::asr_prompt_language(config.language).data()),
                    "set ASR language", error)) return false;
-    // One SDK window covers the complete prefix. Its decoder can revise words
-    // recognized earlier; native short windows only concatenate independent text.
-    const auto window = std::to_string(config.maximum_audio_seconds);
+    // Keep the acoustic window bounded even when the capture spans several windows.
+    const auto window = std::to_string(std::min(config.maximum_audio_seconds, kAsrDecodeWindowSeconds));
     if (!api.check(api.request_set_option(request.get(), "audio_chunk_duration_sec", window.c_str()),
                    "set ASR prefix window", error)) return false;
     const auto id = std::to_string(request_id);
@@ -111,7 +126,7 @@ bool start_prefix_stream(const PrefixApi &api, audiocpp_session *session,
 }
 
 bool transcribe_prefix(const PrefixApi &api, audiocpp_session *session,
-                       const AsrConfig &config, const std::vector<float> &audio,
+                       const AsrConfig &config, std::span<const float> audio,
                        std::size_t chunk, Transcript &out, std::string *error,
                        std::uint64_t request_id, std::size_t revision, const char *stage)
 {
@@ -123,13 +138,13 @@ bool transcribe_prefix(const PrefixApi &api, audiocpp_session *session,
         if (error) *error = "invalid ASR prefix audio or transport chunk";
         return false;
     }
-    if (!start_prefix_stream(api, session, config, error, request_id, revision, stage)) return false;
     struct ResetStream
     {
         const PrefixApi &api;
         audiocpp_session *session;
         ~ResetStream() { (void)api.stream_reset(session); }
     } reset{api, session};
+    if (!start_prefix_stream(api, session, config, error, request_id, revision, stage)) return false;
     std::int64_t offset = 0;
     while (static_cast<std::size_t>(offset) < audio.size())
     {
@@ -217,6 +232,37 @@ struct AsrSession::Impl
         return true;
     }
 
+    bool create_session(std::string *error)
+    {
+        using OptionsFree = decltype(&::audiocpp_options_free);
+        std::unique_ptr<audiocpp_options, OptionsFree> options(nullptr, nullptr);
+        if (!config.lora_path.empty())
+        {
+            const auto create = reinterpret_cast<decltype(&::audiocpp_options_create)>(
+                GetProcAddress(module, "audiocpp_options_create"));
+            const auto set = reinterpret_cast<decltype(&::audiocpp_options_set)>(
+                GetProcAddress(module, "audiocpp_options_set"));
+            const auto release = reinterpret_cast<OptionsFree>(GetProcAddress(module, "audiocpp_options_free"));
+            if (!create || !set || !release)
+            {
+                if (error) *error = "native ASR LoRA options interface missing";
+                return false;
+            }
+            options = decltype(options)(create(), release);
+            if (!options)
+            {
+                if (error) *error = "cannot allocate native ASR LoRA options";
+                return false;
+            }
+            const auto path = config.lora_path.generic_u8string();
+            if (!api.check(set(options.get(), "qwen3_asr.lora", reinterpret_cast<const char *>(path.c_str())),
+                           "set Qwen3-ASR LoRA path", error)) return false;
+        }
+        return detail::create_sdk_session({session_create, session_free, api.last_error}, model,
+            "asr", "streaming", config.backend, config.threads, &session, error,
+            &statistics.backend, nullptr, options.get());
+    }
+
     void clear_utterance()
     {
         active = false;
@@ -227,7 +273,22 @@ struct AsrSession::Impl
         statistics.preview_count = 0;
         statistics.preview_ms = 0.0;
         statistics.refine_ms = 0.0;
-        schedule.configure(config.preview_interval_seconds);
+        schedule.configure(config);
+    }
+
+    bool decode_final(std::span<const float> frames, Transcript &out, std::string *error, const char *stage)
+    {
+        const auto started = Clock::now();
+        const bool ok = transcribe_prefix(api, session, config, frames, chunk, out, error,
+                                          request_id, statistics.preview_count + 1, stage);
+        statistics.refine_ms += elapsed_ms(started);
+        if (const char *rejection = ok ? detail::asr_output_rejection(out.text, config.language) : nullptr)
+        {
+            out = {};
+            if (error) *error = rejection;
+            return false;
+        }
+        return ok;
     }
 };
 
@@ -240,10 +301,15 @@ bool AsrSession::open(Client &client, const AsrConfig &config, std::string *erro
     if (error) error->clear();
     if (!client.ready() || config.model_path.empty() || config.threads < 1 || config.threads > 256 ||
         !std::isfinite(config.preview_interval_seconds) || config.preview_interval_seconds <= 0.0 ||
+        !std::isfinite(config.first_preview_seconds) || config.first_preview_seconds < 0.0 ||
+        config.first_preview_seconds > config.preview_interval_seconds ||
+        !std::isfinite(config.preview_compute_budget) || config.preview_compute_budget <= 0.0 ||
+        config.preview_compute_budget > 1.0 ||
         config.preview_interval_seconds > 30.0 || config.maximum_audio_seconds < 1 ||
-        config.maximum_audio_seconds > 30)
+        config.maximum_audio_seconds > kMaximumAudioSeconds)
     {
-        if (error) *error = "ASR requires an open engine, valid model, positive preview interval, and 1..30 second audio limit";
+        if (error) *error = "ASR requires an open engine, valid model, positive preview interval, and 1.." +
+            std::to_string(kMaximumAudioSeconds) + " second audio limit";
         return false;
     }
     std::filesystem::path model_path;
@@ -252,6 +318,8 @@ bool AsrSession::open(Client &client, const AsrConfig &config, std::string *erro
     AsrConfig selected = config;
     const auto model_utf8 = model_path.generic_u8string();
     selected.model_path.assign(model_utf8.begin(), model_utf8.end());
+    if (!config.lora_path.empty() &&
+        !base::resolve_project_path(config.lora_path, base::process_directory(), selected.lora_path, error)) return false;
     Impl &impl = *impl_;
     impl.module = detail::retain_sdk_library(client.module_handle());
     if (!impl.module)
@@ -264,9 +332,7 @@ bool AsrSession::open(Client &client, const AsrConfig &config, std::string *erro
     const audiocpp_model_config selection{"qwen3_asr", nullptr, nullptr, nullptr};
     if (!impl.api.check(impl.model_load(client.registry(), impl.config.model_path.c_str(), &selection, nullptr, &impl.model),
                         "load Qwen3-ASR model", error) ||
-        !detail::create_sdk_session({impl.session_create, impl.session_free, impl.api.last_error},
-            impl.model, "asr", "streaming", config.backend, config.threads, &impl.session, error,
-            &impl.statistics.backend))
+        !impl.create_session(error))
     {
         close(); return false;
     }
@@ -341,7 +407,7 @@ bool AsrSession::begin(std::string *error, std::uint64_t request_id)
 }
 
 bool AsrSession::push(const float *samples, std::size_t frames, std::vector<Transcript> &out,
-                      std::string *error, bool allow_preview)
+                      std::string *error, bool allow_preview, const std::function<bool()> &may_start_preview)
 {
     Impl &impl = *impl_;
     if (error) error->clear();
@@ -363,6 +429,7 @@ bool AsrSession::push(const float *samples, std::size_t frames, std::vector<Tran
     // Once capture has ended, only drain PCM here. finish() will decode the
     // complete audio, so a temporary preview would duplicate pending final work.
     if (!allow_preview || !impl.schedule.due(impl.audio.size())) return true;
+    if (may_start_preview && !may_start_preview()) return true;
     Transcript preview;
     const auto started = Clock::now();
     const bool ok = transcribe_prefix(impl.api, impl.session, impl.config, impl.audio,
@@ -370,8 +437,11 @@ bool AsrSession::push(const float *samples, std::size_t frames, std::vector<Tran
     const double cost = elapsed_ms(started);
     ++impl.statistics.preview_count;
     impl.statistics.preview_ms += cost;
-    impl.schedule.complete(impl.audio.size(), cost);
+    const bool rejected = ok && detail::asr_output_rejection(preview.text, impl.config.language) != nullptr;
+    impl.schedule.complete(impl.audio.size(), cost, !rejected && !preview.text.empty());
     if (!ok) { impl.active = false; return false; }
+    // Keep the last good preview and continue buffering for the next decode.
+    if (rejected) return true;
     preview.final = false;
     impl.last_preview = preview;
     impl.last_preview_frames = impl.audio.size();
@@ -397,14 +467,36 @@ bool AsrSession::finish(Transcript &out, std::string *error)
         impl.audio.clear();
         return true;
     }
-    const auto started = Clock::now();
-    const bool ok = transcribe_prefix(impl.api, impl.session, impl.config, impl.audio,
-                                      impl.chunk, out, error, impl.request_id, impl.statistics.preview_count + 1, "final");
-    impl.statistics.refine_ms = elapsed_ms(started);
+    const bool ok = impl.decode_final(impl.audio, out, error, "final");
     impl.audio.clear();
-    out.final = true;
-    out.confidence = -1.0f;
     return ok;
+}
+
+bool AsrSession::try_finish_alternate(std::span<const float> audio, Transcript &out, std::string *error,
+                                      const std::function<bool(std::string_view)> &accept)
+{
+    if (error) error->clear();
+    Impl &impl = *impl_;
+    if (!impl.active || impl.audio.empty() || !accept || audio.empty() ||
+        audio.size() > static_cast<std::size_t>(impl.config.maximum_audio_seconds) * 16000 ||
+        !std::all_of(audio.begin(), audio.end(), [](float sample) { return std::isfinite(sample); }))
+    {
+        if (error) *error = "invalid alternate ASR audio or stream state";
+        return false;
+    }
+    Transcript candidate;
+    if (!impl.decode_final(audio, candidate, error, "target_final") || !accept(candidate.text))
+        return false;
+    out = std::move(candidate);
+    impl.statistics.audio_frames = audio.size();
+    impl.active = false;
+    impl.audio.clear();
+    return true;
+}
+
+std::span<const float> AsrSession::pending_audio() const noexcept
+{
+    return impl_->audio;
 }
 
 void AsrSession::reset()

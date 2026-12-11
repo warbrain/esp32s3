@@ -19,6 +19,7 @@ struct audiocpp_request
 {
     bool format_valid = false;
     std::size_t maximum_frames = 16000 * 30;
+    std::string language;
 };
 struct audiocpp_session
 {
@@ -26,6 +27,7 @@ struct audiocpp_session
     std::size_t frames = 0;
     std::size_t previous_frames = 0;
     std::size_t maximum_frames = 16000 * 30;
+    std::string language;
 };
 struct audiocpp_event {};
 struct audiocpp_result
@@ -40,16 +42,10 @@ struct audiocpp_result
 struct audiocpp_audio_frontend
 {
     audiocpp_audio_frontend_statistics statistics{};
-    std::vector<float> pending;
     std::vector<float> vad_pending;
     std::size_t maximum_frames = 480000;
     float threshold = 0.35f;
     bool active = false;
-};
-struct audiocpp_hgtcrn
-{
-    audiocpp_hgtcrn_statistics statistics{};
-    std::size_t maximum_frames = 480000;
 };
 #endif
 
@@ -74,13 +70,6 @@ bool frontend_mode(const wchar_t *expected)
 {
     wchar_t value[32]{};
     const DWORD count = GetEnvironmentVariableW(L"HMI_TEST_FRONTEND_MODE", value, 32);
-    return count != 0 && count < 32 && wcscmp(value, expected) == 0;
-}
-
-bool hgtcrn_mode(const wchar_t *expected)
-{
-    wchar_t value[32]{};
-    const DWORD count = GetEnvironmentVariableW(L"HMI_TEST_HGTCRN_MODE", value, 32);
     return count != 0 && count < 32 && wcscmp(value, expected) == 0;
 }
 
@@ -112,18 +101,13 @@ void frontend_observe_vad(audiocpp_audio_frontend &frontend, bool flush)
     }
 }
 
-audiocpp_status frontend_output(audiocpp_audio_frontend &frontend, std::size_t count,
-                                audiocpp_result **out)
+audiocpp_status frontend_output(audiocpp_audio_frontend &frontend, const float *samples,
+                                std::size_t frames, audiocpp_result **out)
 {
-    if (count == 0) return AUDIOCPP_OK;
     auto *result = new (std::nothrow) audiocpp_result;
     if (!result) return AUDIOCPP_ERR_OUT_OF_MEMORY;
-    result->samples.assign(frontend.pending.begin(),
-        frontend.pending.begin() + static_cast<std::ptrdiff_t>(count));
-    frontend.pending.erase(frontend.pending.begin(),
-        frontend.pending.begin() + static_cast<std::ptrdiff_t>(count));
-    frontend.statistics.output_frames += count;
-    frontend.statistics.pending_frames = frontend.pending.size();
+    result->samples.assign(samples, samples + frames);
+    frontend.statistics.output_frames += frames;
     if (frontend_mode(L"invalid_format")) result->sample_rate = 48000;
     if (frontend_mode(L"invalid_audio")) result->samples.front() = std::numeric_limits<float>::quiet_NaN();
     if (frontend_mode(L"excess_output"))
@@ -152,16 +136,15 @@ audiocpp_status audiocpp_audio_frontend_create(const audiocpp_audio_frontend_con
                                               audiocpp_audio_frontend **out)
 {
     if (out) *out = nullptr;
-    if (!config || !out || config->struct_size < sizeof(*config) || config->max_frames > 480000 ||
+    if (!config || !out || config->struct_size < sizeof(*config) || config->max_frames > 960000 ||
         (config->vad_threshold != 0.0f && !(config->vad_threshold > 0.0f && config->vad_threshold < 1.0f)))
         return AUDIOCPP_ERR_INVALID_ARGUMENT;
+    if (config->gtcrn_model_path && *config->gtcrn_model_path) return AUDIOCPP_ERR_NOT_AVAILABLE;
     if (frontend_mode(L"create_failure")) return AUDIOCPP_ERR_LOAD_FAILED;
     auto *frontend = new (std::nothrow) audiocpp_audio_frontend;
     if (!frontend) return AUDIOCPP_ERR_OUT_OF_MEMORY;
     frontend->statistics.struct_size = sizeof(frontend->statistics);
     frontend->statistics.version = AUDIOCPP_AUDIO_FRONTEND_STATISTICS_VERSION;
-    if (config->gtcrn_model_path && *config->gtcrn_model_path)
-        frontend->statistics.flags |= AUDIOCPP_AUDIO_FRONTEND_GTCRN_ENABLED;
     if (config->vad_model_path && *config->vad_model_path)
         frontend->statistics.flags |= AUDIOCPP_AUDIO_FRONTEND_VAD_ENABLED;
     frontend->maximum_frames = config->max_frames != 0 ? config->max_frames : 480000;
@@ -174,14 +157,12 @@ audiocpp_status audiocpp_audio_frontend_reset(audiocpp_audio_frontend *frontend,
 {
     if (!frontend) return AUDIOCPP_ERR_INVALID_ARGUMENT;
     if (frontend_mode(L"reset_failure")) return AUDIOCPP_ERR_RUNTIME;
-    const auto flags = frontend->statistics.flags &
-        (AUDIOCPP_AUDIO_FRONTEND_GTCRN_ENABLED | AUDIOCPP_AUDIO_FRONTEND_VAD_ENABLED);
+    const auto flags = frontend->statistics.flags & AUDIOCPP_AUDIO_FRONTEND_VAD_ENABLED;
     frontend->statistics = {};
     frontend->statistics.struct_size = sizeof(frontend->statistics);
     frontend->statistics.version = AUDIOCPP_AUDIO_FRONTEND_STATISTICS_VERSION;
     frontend->statistics.flags = flags;
     frontend->statistics.request_id = request_id;
-    frontend->pending.clear();
     frontend->vad_pending.clear();
     frontend->active = true;
     return AUDIOCPP_OK;
@@ -203,18 +184,11 @@ audiocpp_status audiocpp_audio_frontend_push(audiocpp_audio_frontend *frontend, 
         return AUDIOCPP_ERR_RUNTIME;
     }
     if (frames == 0) return AUDIOCPP_OK;
-    frontend->pending.insert(frontend->pending.end(), samples, samples + frames);
     if ((frontend->statistics.flags & AUDIOCPP_AUDIO_FRONTEND_VAD_ENABLED) != 0)
         frontend->vad_pending.insert(frontend->vad_pending.end(), samples, samples + frames);
     frontend->statistics.input_frames += frames;
-    frontend->statistics.pending_frames = frontend->pending.size();
     frontend_observe_vad(*frontend, false);
-    const bool denoising = (frontend->statistics.flags & AUDIOCPP_AUDIO_FRONTEND_GTCRN_ENABLED) != 0;
-    // Simulate lookahead deterministically; this fixture never runs a denoising model.
-    const auto delayed = denoising ? std::min<std::size_t>(256, frontend->pending.size()) : 0;
-    const auto count = frontend->pending.size() - delayed;
-    if (denoising) frontend->statistics.gtcrn_frames += (frames + 255) / 256;
-    return frontend_output(*frontend, count, out);
+    return frontend_output(*frontend, samples, frames, out);
 }
 
 audiocpp_status audiocpp_audio_frontend_finish(audiocpp_audio_frontend *frontend, audiocpp_result **out)
@@ -228,8 +202,7 @@ audiocpp_status audiocpp_audio_frontend_finish(audiocpp_audio_frontend *frontend
         return AUDIOCPP_ERR_RUNTIME;
     }
     frontend_observe_vad(*frontend, true);
-    const auto status = frontend_output(*frontend, frontend->pending.size(), out);
-    if (status != AUDIOCPP_OK) return status;
+    frontend->statistics.speech_active = 0;
     frontend->active = false;
     frontend->statistics.flags |= AUDIOCPP_AUDIO_FRONTEND_FINISHED;
     return AUDIOCPP_OK;
@@ -247,81 +220,6 @@ audiocpp_status audiocpp_audio_frontend_get_statistics(const audiocpp_audio_fron
 }
 
 void audiocpp_audio_frontend_free(audiocpp_audio_frontend *frontend) { delete frontend; }
-
-audiocpp_status audiocpp_hgtcrn_create(const audiocpp_hgtcrn_config *config, audiocpp_hgtcrn **out)
-{
-    if (out) *out = nullptr;
-    if (!config || !out || config->struct_size < sizeof(*config) || !config->model_path ||
-        !*config->model_path || config->max_frames > 480000 || config->reserved != 0)
-        return AUDIOCPP_ERR_INVALID_ARGUMENT;
-    if (hgtcrn_mode(L"create_failure")) return AUDIOCPP_ERR_LOAD_FAILED;
-    auto *session = new (std::nothrow) audiocpp_hgtcrn;
-    if (!session) return AUDIOCPP_ERR_OUT_OF_MEMORY;
-    session->maximum_frames = config->max_frames != 0 ? config->max_frames : 480000;
-    session->statistics.struct_size = sizeof(session->statistics);
-    session->statistics.version = AUDIOCPP_HGTCRN_STATISTICS_VERSION;
-    session->statistics.flags = AUDIOCPP_HGTCRN_READY;
-    *out = session;
-    return AUDIOCPP_OK;
-}
-
-audiocpp_status audiocpp_hgtcrn_run(audiocpp_hgtcrn *session, const float *samples, size_t frames,
-                                   uint64_t request_id, audiocpp_result **out)
-{
-    if (out) *out = nullptr;
-    if (!session || !samples || !out || frames < 4608 || frames > session->maximum_frames)
-        return AUDIOCPP_ERR_INVALID_ARGUMENT;
-    for (std::size_t index = 0; index < frames * 2; ++index)
-        if (!std::isfinite(samples[index])) return AUDIOCPP_ERR_INVALID_ARGUMENT;
-    session->statistics = {};
-    auto &stats = session->statistics;
-    stats.struct_size = sizeof(stats);
-    stats.version = AUDIOCPP_HGTCRN_STATISTICS_VERSION;
-    stats.flags = AUDIOCPP_HGTCRN_READY;
-    stats.channels = 2;
-    stats.request_id = request_id;
-    stats.input_frames = frames;
-    if (hgtcrn_mode(L"run_failure"))
-    {
-        stats.flags |= AUDIOCPP_HGTCRN_FAILED;
-        return AUDIOCPP_ERR_RUNTIME;
-    }
-    if (hgtcrn_mode(L"missing_audio")) return AUDIOCPP_OK;
-    auto *result = new (std::nothrow) audiocpp_result;
-    if (!result) return AUDIOCPP_ERR_OUT_OF_MEMORY;
-    result->samples.resize(frames);
-    for (std::size_t index = 0; index < frames; ++index) result->samples[index] = samples[index * 2];
-    stats.flags |= AUDIOCPP_HGTCRN_SUCCEEDED;
-    stats.output_frames = frames;
-    stats.right_padding_frames = static_cast<uint32_t>((256 - frames % 256) % 256);
-    stats.stft_frames = (frames + stats.right_padding_frames) / 256 + 1;
-    stats.wpe_taps = 18;
-    stats.iva_iterations = 20;
-    stats.iva_speech_channel = 1;
-    stats.channel_correlation = 0.25;
-    stats.channel_rms_ratio = 0.75;
-    if (hgtcrn_mode(L"invalid_rate")) result->sample_rate = 48000;
-    if (hgtcrn_mode(L"invalid_channels")) result->channels = 2;
-    if (hgtcrn_mode(L"wrong_length")) result->samples.pop_back();
-    if (hgtcrn_mode(L"invalid_audio")) result->samples.front() = std::numeric_limits<float>::quiet_NaN();
-    if (hgtcrn_mode(L"wrong_request")) ++stats.request_id;
-    *out = result;
-    return AUDIOCPP_OK;
-}
-
-audiocpp_status audiocpp_hgtcrn_get_statistics(const audiocpp_hgtcrn *session,
-                                             audiocpp_hgtcrn_statistics *out)
-{
-    if (!session || !out || out->struct_size < sizeof(*out)) return AUDIOCPP_ERR_INVALID_ARGUMENT;
-    if (hgtcrn_mode(L"statistics_failure")) return AUDIOCPP_ERR_RUNTIME;
-    const auto size = out->struct_size;
-    *out = session->statistics;
-    out->struct_size = size;
-    if (hgtcrn_mode(L"invalid_statistics")) out->total_ms = std::numeric_limits<double>::quiet_NaN();
-    return AUDIOCPP_OK;
-}
-
-void audiocpp_hgtcrn_free(audiocpp_hgtcrn *session) { delete session; }
 #endif
 
 audiocpp_status audiocpp_registry_create(const char *, audiocpp_registry **out)
@@ -399,8 +297,11 @@ audiocpp_status audiocpp_request_set_option(audiocpp_request *request, const cha
         char *end = nullptr;
         const auto seconds = std::strtoul(value, &end, 10);
         if (!end || *end != '\0' || seconds < 1 || seconds > 30) return AUDIOCPP_ERR_INVALID_ARGUMENT;
-        request->maximum_frames = static_cast<std::size_t>(seconds) * 16000;
+        // The native stream may consume more than one acoustic window.
+        request->maximum_frames = (asr_mode(L"report_long_stream") ? 60 : static_cast<std::size_t>(seconds)) * 16000;
     }
+    else if (std::strcmp(key, "language") == 0)
+        request->language = value;
     return AUDIOCPP_OK;
 }
 audiocpp_status audiocpp_stream_start(audiocpp_session *session, const audiocpp_request *request)
@@ -409,6 +310,7 @@ audiocpp_status audiocpp_stream_start(audiocpp_session *session, const audiocpp_
     session->active = true;
     session->frames = 0;
     session->maximum_frames = request->maximum_frames;
+    session->language = request->language;
     return AUDIOCPP_OK;
 }
 audiocpp_status audiocpp_stream_push(audiocpp_session *session, const float *samples, size_t frames,
@@ -437,8 +339,28 @@ audiocpp_status audiocpp_stream_finish(audiocpp_session *session, audiocpp_resul
     if (asr_mode(L"slow")) Sleep(25);
     auto *result = new (std::nothrow) audiocpp_result;
     if (!result) return AUDIOCPP_ERR_OUT_OF_MEMORY;
-    if (asr_mode(L"report_frames"))
+    if (asr_mode(L"report_frames") || asr_mode(L"report_long_stream"))
         result->text = "frames=" + std::to_string(session->frames);
+    else if (asr_mode(L"report_language"))
+        result->text = "language=" + session->language;
+    else if (asr_mode(L"kana_balanced"))
+        result->text = "会議を今から、始め。";
+    else if (asr_mode(L"kana_dominant"))
+        result->text = "これから会議室にいきました。";
+    else if (asr_mode(L"kana_only"))
+        result->text = "おはよう。";
+    else if (asr_mode(L"kana_inline"))
+        result->text = "请打开ひまわり和カレンダー。";
+    else if (asr_mode(L"kana_quoted"))
+        result->text = "请看「会議を今から、始め」这句。";
+    else if (asr_mode(L"kana_english"))
+        result->text = "Keep the term 「会議を今から、始め」.";
+    else if (asr_mode(L"repetitive"))
+    {
+        for (int i = 0; i < 256; ++i) result->text += "甲乙丙";
+    }
+    else if (asr_mode(L"short_empty") && session->frames < 16000)
+        result->text.clear();
     else if (session->previous_frames == session->frames)
         result->text = "final refined phrase";
     else if (session->frames >= 64000)

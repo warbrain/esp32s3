@@ -20,7 +20,8 @@ inline bool create_sdk_session(const SessionApi &api, audiocpp_model *model,
                                const std::string &backend, int threads,
                                audiocpp_session **out, std::string *error,
                                std::string *selected_backend = nullptr,
-                               const audiocpp_options *cuda_tts_options = nullptr)
+                               const audiocpp_options *cuda_tts_options = nullptr,
+                               const audiocpp_options *session_options = nullptr)
 {
     *out = nullptr;
     if (selected_backend) selected_backend->clear();
@@ -33,8 +34,8 @@ inline bool create_sdk_session(const SessionApi &api, audiocpp_model *model,
         const audiocpp_backend_config config{candidate, 0, threads};
         audiocpp_session *session = nullptr;
         // CUDA-specific tuning must not leak into another task or backend on fallback.
-        const auto *options = std::string(task) == "tts" && std::string(candidate) == "cuda" ?
-            cuda_tts_options : nullptr;
+        const auto *options = cuda_tts_options && std::string(task) == "tts" && std::string(candidate) == "cuda" ?
+            cuda_tts_options : session_options;
         const auto status = api.create(model, task, mode, &config, options, &session);
         if (status == AUDIOCPP_OK && session)
         {

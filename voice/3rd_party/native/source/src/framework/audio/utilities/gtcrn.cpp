@@ -843,8 +843,6 @@ struct GraphBuildOutput {
 
 struct GTCRNModelState {
     GTCRNWeights weights;
-    // HMI FUNCTIONAL: select the dual-microphone variant without changing standard GTCRN.
-    bool hgtcrn = false;
 };
 
 class GTCRNFrameGraph {
@@ -874,23 +872,17 @@ public:
             cache = core::make_tensor(build_ctx, GGML_TYPE_F32, shape({kReducedFreqBins, kChannels}));
         }
 
-        core::TensorValue feat;
-        if (state_.hgtcrn) {
-            features_ = core::make_tensor(build_ctx, GGML_TYPE_F32, shape({1, 6, 1, kFreqBins}));
-            feat = features_;
-        } else {
-            auto real = modules::SliceModule({3, 0, 1}).build(build_ctx, input_);
-            real = core::reshape_tensor(build_ctx, contiguous(build_ctx, real), shape({1, kFreqBins, 1}));
-            auto imag = modules::SliceModule({3, 1, 1}).build(build_ctx, input_);
-            imag = core::reshape_tensor(build_ctx, contiguous(build_ctx, imag), shape({1, kFreqBins, 1}));
-            auto mag = sqrt_eps(build_ctx, add(build_ctx, core::wrap_tensor(ggml_sqr(build_ctx.ggml, real.tensor), real.shape, GGML_TYPE_F32), core::wrap_tensor(ggml_sqr(build_ctx.ggml, imag.tensor), imag.shape, GGML_TYPE_F32)), 1.0e-12F);
-            feat = modules::ConcatModule({1}).build(
-                build_ctx,
-                core::reshape_tensor(build_ctx, mag, shape({1, 1, kFreqBins, 1})),
-                core::reshape_tensor(build_ctx, real, shape({1, 1, kFreqBins, 1})));
-            feat = modules::ConcatModule({1}).build(build_ctx, feat, core::reshape_tensor(build_ctx, imag, shape({1, 1, kFreqBins, 1})));
-            feat = modules::TransposeModule({{0, 1, 3, 2}, 4}).build(build_ctx, feat);
-        }
+        auto real = modules::SliceModule({3, 0, 1}).build(build_ctx, input_);
+        real = core::reshape_tensor(build_ctx, contiguous(build_ctx, real), shape({1, kFreqBins, 1}));
+        auto imag = modules::SliceModule({3, 1, 1}).build(build_ctx, input_);
+        imag = core::reshape_tensor(build_ctx, contiguous(build_ctx, imag), shape({1, kFreqBins, 1}));
+        auto mag = sqrt_eps(build_ctx, add(build_ctx, core::wrap_tensor(ggml_sqr(build_ctx.ggml, real.tensor), real.shape, GGML_TYPE_F32), core::wrap_tensor(ggml_sqr(build_ctx.ggml, imag.tensor), imag.shape, GGML_TYPE_F32)), 1.0e-12F);
+        auto feat = modules::ConcatModule({1}).build(
+            build_ctx,
+            core::reshape_tensor(build_ctx, mag, shape({1, 1, kFreqBins, 1})),
+            core::reshape_tensor(build_ctx, real, shape({1, 1, kFreqBins, 1})));
+        feat = modules::ConcatModule({1}).build(build_ctx, feat, core::reshape_tensor(build_ctx, imag, shape({1, 1, kFreqBins, 1})));
+        feat = modules::TransposeModule({{0, 1, 3, 2}, 4}).build(build_ctx, feat);
         feat = erb_compress(build_ctx, feat, state_.weights.erb_fc);
         feat = sfe_freq(build_ctx, feat);
         auto e0 = conv_block(build_ctx, feat, state_.weights.encoder0);
@@ -914,13 +906,13 @@ public:
         dp = dpgrnn(build_ctx, dp.y, inter_cache_in_[1], zero_hidden8_, ones4_, ones8_, state_.weights.dpgrnn2);
         inter_cache_out_[1] = dp.inter_cache;
 
-        gt = gt_block(build_ctx, add(build_ctx, dp.y, en_outs[4]), conv_cache_in_[3], tra_cache_in_[3], ones16_, state_.weights.decoder_gt[0], !state_.hgtcrn);
+        gt = gt_block(build_ctx, add(build_ctx, dp.y, en_outs[4]), conv_cache_in_[3], tra_cache_in_[3], ones16_, state_.weights.decoder_gt[0], true);
         conv_cache_out_[3] = gt.conv_cache;
         tra_cache_out_[3] = gt.tra_cache;
-        gt = gt_block(build_ctx, add(build_ctx, gt.y, en_outs[3]), conv_cache_in_[4], tra_cache_in_[4], ones16_, state_.weights.decoder_gt[1], !state_.hgtcrn);
+        gt = gt_block(build_ctx, add(build_ctx, gt.y, en_outs[3]), conv_cache_in_[4], tra_cache_in_[4], ones16_, state_.weights.decoder_gt[1], true);
         conv_cache_out_[4] = gt.conv_cache;
         tra_cache_out_[4] = gt.tra_cache;
-        gt = gt_block(build_ctx, add(build_ctx, gt.y, en_outs[2]), conv_cache_in_[5], tra_cache_in_[5], ones16_, state_.weights.decoder_gt[2], !state_.hgtcrn);
+        gt = gt_block(build_ctx, add(build_ctx, gt.y, en_outs[2]), conv_cache_in_[5], tra_cache_in_[5], ones16_, state_.weights.decoder_gt[2], true);
         conv_cache_out_[5] = gt.conv_cache;
         tra_cache_out_[5] = gt.tra_cache;
         auto y = conv_transpose2d_freq_stride2(build_ctx, add(build_ctx, gt.y, en_outs[1]), state_.weights.decoder3.conv);
@@ -984,10 +976,8 @@ public:
         std::array<std::vector<float>, 6> & conv_cache,
         std::array<std::vector<float>, 6> & tra_cache,
         std::array<std::vector<float>, 2> & inter_cache,
-        float * output_frame,
-        const float * features = nullptr) {
+        float * output_frame) {
         core::write_tensor_f32(input_, input_frame, static_cast<size_t>(kFreqBins * 2));
-        if (state_.hgtcrn) core::write_tensor_f32(features_, features, static_cast<size_t>(kFreqBins * 6));
         for (int i = 0; i < 6; ++i) {
             core::write_tensor_f32(conv_cache_in_[static_cast<size_t>(i)], conv_cache[static_cast<size_t>(i)]);
             core::write_tensor_f32(tra_cache_in_[static_cast<size_t>(i)], tra_cache[static_cast<size_t>(i)]);
@@ -1015,7 +1005,6 @@ private:
     const GTCRNModelState & state_;
     std::unique_ptr<ggml_context, GgmlContextDeleter> ctx_;
     core::TensorValue input_;
-    core::TensorValue features_;
     core::TensorValue zero_hidden8_;
     core::TensorValue ones4_;
     core::TensorValue ones8_;
@@ -1076,21 +1065,8 @@ GTCRNModel GTCRNModel::load_from_safetensors(const std::filesystem::path & check
 GTCRNModel GTCRNModel::load_from_safetensors(
     const std::filesystem::path & checkpoint_path,
     const core::BackendConfig & backend_config) {
-    return load_impl(checkpoint_path, backend_config, false);
-}
-
-GTCRNModel GTCRNModel::load_hgtcrn_from_safetensors(
-    const std::filesystem::path & checkpoint_path,
-    const core::BackendConfig & backend_config) {
-    return load_impl(checkpoint_path, backend_config, true);
-}
-
-GTCRNModel GTCRNModel::load_impl(
-    const std::filesystem::path & checkpoint_path,
-    const core::BackendConfig & backend_config, bool hgtcrn) {
     auto source = assets::open_tensor_source(checkpoint_path);
     auto state = std::make_shared<GTCRNModelState>();
-    state->hgtcrn = hgtcrn;
     auto & weights = state->weights;
     weights.source_path = checkpoint_path;
     weights.backend.reset(core::init_backend(backend_config));
@@ -1102,7 +1078,7 @@ GTCRNModel GTCRNModel::load_impl(
     weights.store = std::make_shared<core::BackendWeightStore>(weights.backend.get(), weights.backend_type, "GTCRN", 4ull * 1024ull * 1024ull);
     weights.erb_fc = {weights.store->load_f32_tensor(*source, "erb.erb_fc.weight", {kErbHighBins, kFreqBins - kErbLowBins}), std::nullopt};
     weights.ierb_fc = {weights.store->load_f32_tensor(*source, "erb.ierb_fc.weight", {kFreqBins - kErbLowBins, kErbHighBins}), std::nullopt};
-    weights.encoder0 = load_conv_block(*weights.store, *source, "encoder.en_convs.0", hgtcrn ? 18 : 9, kChannels, 5, 2, 2, 1, false, false);
+    weights.encoder0 = load_conv_block(*weights.store, *source, "encoder.en_convs.0", 9, kChannels, 5, 2, 2, 1, false, false);
     weights.encoder1 = load_conv_block(*weights.store, *source, "encoder.en_convs.1", kChannels, kChannels, 5, 2, 2, 2, false, false);
     weights.encoder_gt = {
         load_gt_block(*weights.store, *source, "encoder.en_convs.2", false, 1),
@@ -1112,9 +1088,9 @@ GTCRNModel GTCRNModel::load_impl(
     weights.dpgrnn1 = load_dpgrnn(*weights.store, *source, "dpgrnn1");
     weights.dpgrnn2 = load_dpgrnn(*weights.store, *source, "dpgrnn2");
     weights.decoder_gt = {
-        load_gt_block(*weights.store, *source, "decoder.de_convs.0", !hgtcrn, 5),
-        load_gt_block(*weights.store, *source, "decoder.de_convs.1", !hgtcrn, 2),
-        load_gt_block(*weights.store, *source, "decoder.de_convs.2", !hgtcrn, 1),
+        load_gt_block(*weights.store, *source, "decoder.de_convs.0", true, 5),
+        load_gt_block(*weights.store, *source, "decoder.de_convs.1", true, 2),
+        load_gt_block(*weights.store, *source, "decoder.de_convs.2", true, 1),
     };
     weights.decoder3 = load_conv_block(*weights.store, *source, "decoder.de_convs.3", kChannels, kChannels, 5, 2, 2, 2, true, false);
     weights.decoder4 = load_conv_block(*weights.store, *source, "decoder.de_convs.4", kChannels, 2, 5, 2, 2, 1, true, true);
@@ -1182,18 +1158,7 @@ void GTCRNStreamingSession::process_stft_frame(const float * spec_frame_257x2, f
     if (spec_frame_257x2 == nullptr || out_spec_frame_257x2 == nullptr || state_ == nullptr || !state_->graph) {
         throw std::runtime_error("GTCRN streaming session is not initialized");
     }
-    if (model_->hgtcrn) throw std::invalid_argument("H-GTCRN requires dual-channel derived features");
     state_->graph->run(spec_frame_257x2, state_->conv_cache, state_->tra_cache, state_->inter_cache, out_spec_frame_257x2);
-}
-
-void GTCRNStreamingSession::process_hgtcrn_frame(
-    const float * features_6x257, const float * reference_spec_257x2, float * out_spec_frame_257x2) {
-    if (features_6x257 == nullptr || reference_spec_257x2 == nullptr || out_spec_frame_257x2 == nullptr ||
-        model_ == nullptr || !model_->hgtcrn || state_ == nullptr || !state_->graph) {
-        throw std::invalid_argument("H-GTCRN frame requires its six features, reference spectrum and initialized graph");
-    }
-    state_->graph->run(reference_spec_257x2, state_->conv_cache, state_->tra_cache,
-                       state_->inter_cache, out_spec_frame_257x2, features_6x257);
 }
 
 }  // namespace engine::audio

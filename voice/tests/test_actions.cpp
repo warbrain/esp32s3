@@ -13,10 +13,7 @@ HMI_TEST(action_rejects_unknown_or_missing_parameters_without_side_effects)
     CHECK(!execute({"key", {{"chord", "Ctrl+"}}}, context).ok);
     CHECK(!execute({"key", {{"chord", "Ctrl+Ctrl+A"}}}, context).ok);
     CHECK(!execute({"key", {{"chord", "NotAKey"}}}, context).ok);
-    CHECK(!execute({"wait", {{"ms", "-1"}}}, context).ok);
-    CHECK(!execute({"wait", {{"ms", "10001"}}}, context).ok);
-    CHECK(!execute({"wait", {{"ms", "1x"}}}, context).ok);
-    CHECK(execute({"wait", {{"ms", "0"}}}, context).ok);
+    CHECK(!execute({"wait", {{"ms", "0"}}}, context).ok);
     CHECK(!execute({"text", {{"text", "hello"}}}, context).ok);
 }
 

@@ -1,0 +1,28 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+dependencies:
+  espressif/esp-tflite-micro:
+    version: "==1.4.4"
+    rules:
+      - if: "$CONFIG{VOICE_WAKEWORD_TFLM} == \"y\""
+  # TFLM 1.4.4 requires ^1.5.0. Keep the kernel version reproducible.
+  espressif/esp-nn:
+    version: "==1.5.0"
+    rules:
+      - if: "$CONFIG{VOICE_WAKEWORD_TFLM} == \"y\""
+  esphome/esp-micro-speech-features:
+    version: "==1.2.3"
+    rules:
+      - if: "$CONFIG{VOICE_WAKEWORD_TFLM} == \"y\""

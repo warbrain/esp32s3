@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -28,6 +29,7 @@ namespace
 {
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
+constexpr auto focused_editor_lookup_wait = std::chrono::milliseconds(200);
 
 double elapsed_ms(Clock::time_point started)
 {
@@ -160,7 +162,7 @@ void describe_control(InsertResult &result, WindowIdentity target)
     result.control_unicode = IsWindowUnicode(focus) ? 1 : 0;
 }
 
-enum class NativeEdit { Other, Edit, Scintilla };
+enum class NativeEdit { Other, Edit, RichEdit, Scintilla };
 
 NativeEdit native_edit(HWND focus)
 {
@@ -168,8 +170,9 @@ NativeEdit native_edit(HWND focus)
     if (!GetClassNameW(focus, name, 256)) return NativeEdit::Other;
     const auto is_class = [&name](const wchar_t *expected) { return _wcsicmp(name, expected) == 0; };
     if (is_class(L"Scintilla")) return NativeEdit::Scintilla;
-    if (is_class(L"Edit") || is_class(L"RichEdit") || is_class(L"RichEdit20W") ||
-        is_class(L"RichEdit20A") || is_class(L"RichEdit50W") || is_class(L"RichEditD2DPT")) return NativeEdit::Edit;
+    if (is_class(L"Edit")) return NativeEdit::Edit;
+    if (is_class(L"RichEdit") || is_class(L"RichEdit20W") || is_class(L"RichEdit20A") ||
+        is_class(L"RichEdit50W") || is_class(L"RichEditD2DPT")) return NativeEdit::RichEdit;
     return NativeEdit::Other;
 }
 
@@ -190,6 +193,66 @@ std::optional<bool> native_editable(WindowIdentity target)
     return (style & (WS_DISABLED | ES_READONLY | ES_PASSWORD)) == 0;
 }
 
+bool live_edit_message(HWND focus, UINT message, WPARAM wparam, LPARAM lparam, DWORD_PTR &result)
+{
+    return SendMessageTimeoutW(focus, message, wparam, lparam,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 50, &result) != 0;
+}
+
+bool live_edit_writable(WindowIdentity target)
+{
+    DWORD_PTR mask = 0;
+    return foreground_matches(target) && native_editable(target) == true &&
+        live_edit_message(target.focus, EM_GETPASSWORDCHAR, 0, 0, mask) && mask == 0;
+}
+
+struct LiveSelection
+{
+    DWORD begin = MAXDWORD;
+    DWORD end = MAXDWORD;
+
+    bool operator==(const LiveSelection &) const = default;
+};
+
+std::optional<LiveSelection> observe_live_selection(HWND focus)
+{
+    LiveSelection result;
+    DWORD_PTR ignored = 0;
+    if (!live_edit_message(focus, EM_GETSEL, reinterpret_cast<WPARAM>(&result.begin),
+        reinterpret_cast<LPARAM>(&result.end), ignored) || result.begin > result.end || result.end == MAXDWORD)
+        return std::nullopt;
+    return result;
+}
+
+struct LiveEditSnapshot
+{
+    std::wstring text;
+    LiveSelection selection;
+};
+
+std::optional<LiveEditSnapshot> observe_live_edit(WindowIdentity target, NativeEdit kind)
+{
+    const auto before = observe_live_selection(target.focus);
+    DWORD_PTR length = 0, copied = 0;
+    if (!before || !live_edit_message(target.focus, WM_GETTEXTLENGTH, 0, 0, length) ||
+        length > detail::maximum_verification_text_units) return std::nullopt;
+    // The spare unit detects growth between the length query and text read.
+    std::wstring text(static_cast<std::size_t>(length) + 2, L'\0');
+    if (!live_edit_message(target.focus, WM_GETTEXT, text.size(), reinterpret_cast<LPARAM>(text.data()), copied) ||
+        copied != length) return std::nullopt;
+    text.resize(static_cast<std::size_t>(copied));
+    const auto after = observe_live_selection(target.focus);
+    if (!after || *before != *after || !foreground_matches(target) ||
+        !detail::input_verification::valid_utf16(text) ||
+        !detail::input_verification::valid_boundary(text, after->begin) ||
+        !detail::input_verification::valid_boundary(text, after->end)) return std::nullopt;
+    // Rich Edit may count paragraph breaks and embedded objects differently
+    // from WM_GETTEXT. Only use ranges whose offsets can be mapped exactly.
+    if (kind == NativeEdit::RichEdit && text.find_first_of(L"\r\n\ufffc") != std::wstring::npos)
+        return std::nullopt;
+    return LiveEditSnapshot{std::move(text), *after};
+}
+
 bool definitely_not_written(HRESULT status)
 {
     // These provider responses explicitly reject the operation. Other errors
@@ -197,19 +260,36 @@ bool definitely_not_written(HRESULT status)
     return status == E_NOTIMPL || status == UIA_E_NOTSUPPORTED;
 }
 
-bool clipboard_input_process(DWORD pid)
+std::wstring input_process_name(DWORD pid)
 {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) return false;
+    if (!process) return {};
     wchar_t path[32768]{};
     DWORD length = 32768;
     const bool queried = QueryFullProcessImageNameW(process, 0, path, &length) != FALSE;
     CloseHandle(process);
-    if (!queried) return false;
+    if (!queried) return {};
     const std::wstring_view full(path, length);
     const auto slash = full.find_last_of(L"\\/");
-    const std::wstring name(full.substr(slash == std::wstring_view::npos ? 0 : slash + 1));
+    return std::wstring(full.substr(slash == std::wstring_view::npos ? 0 : slash + 1));
+}
+
+bool wechat_process(const std::wstring &name)
+{
     return _wcsicmp(name.c_str(), L"Weixin.exe") == 0 || _wcsicmp(name.c_str(), L"WeChat.exe") == 0 ||
+        _wcsicmp(name.c_str(), L"WeChatAppEx.exe") == 0;
+}
+
+bool wechat_paste_window(InputScope scope, WindowIdentity target)
+{
+    return (scope == InputScope::FocusedEditOrWeChat || scope == InputScope::FocusedEditOrTerminalOrWeChat) &&
+        detail::wechat_input_host_focus(target.window, target.pid, target.focus);
+}
+
+bool clipboard_input_process(DWORD pid)
+{
+    const auto name = input_process_name(pid);
+    return wechat_process(name) ||
         _wcsicmp(name.c_str(), L"Notepad.exe") == 0 || _wcsicmp(name.c_str(), L"wordpad.exe") == 0 ||
         _wcsicmp(name.c_str(), L"WINWORD.EXE") == 0 || _wcsicmp(name.c_str(), L"EXCEL.EXE") == 0;
 }
@@ -293,19 +373,22 @@ public:
         if (published_)
         {
             if (!submitted_) (void)restore();
-            else (void)materialize();
+            else if (text_) (void)materialize();
         }
         if (window_) DestroyWindow(window_);
         if (atom_) UnregisterClassW(class_name_.c_str(), instance_);
         if (text_) GlobalFree(text_);
     }
 
-    void copy_observation(InsertResult &result) const
+    void copy_observation(InsertResult &result, Clock::time_point input_started) const
     {
         copy_send_input_observation(result, send_input_);
+        if (keys_submitted_)
+            result.delivery_ms = std::chrono::duration<double, std::milli>(*keys_submitted_ - input_started).count();
     }
 
-    InsertResult insert(const std::wstring &text)
+    InsertResult insert(const std::wstring &text, bool short_read_wait, bool &snapshot_failed,
+                        const std::function<bool()> &confirm_focus)
     {
         const auto fail = [this](std::string detail) {
             if (!snapshot_detail_.empty()) detail += "; " + snapshot_detail_;
@@ -349,8 +432,17 @@ public:
         }
         snapshot_detail_ = "snapshot_ms=" + std::to_string(elapsed_ms(snapshot_started)) +
             " snapshot=" + (requires_ole_ ? "ole" : "native");
+        if (saved && confirm_focus)
+        {
+            const DWORD saved_sequence = GetClipboardSequenceNumber();
+            clipboard.close();
+            if (!confirm_focus()) return fail("Unicode paste cancelled: editor focus changed before clipboard change");
+            if (!clipboard.open(window_) || GetClipboardSequenceNumber() != saved_sequence)
+                return fail("Unicode paste cancelled: clipboard became busy or changed while checking editor focus");
+        }
         if (!saved || !foreground_matches(target_) || !paste_keys_released())
         {
+            snapshot_failed = !saved;
             clipboard.close();
             return fail(saved ? "Unicode paste cancelled before clipboard change" :
                 "Unicode paste: clipboard cannot be fully preserved; no input sent; " + snapshot_error_);
@@ -383,6 +475,7 @@ public:
         keys[3].ki.wVk = VK_CONTROL; keys[3].ki.dwFlags = KEYEVENTF_KEYUP;
         submitted_ = true;
         const UINT sent = measured_send_input(4, keys, send_input_);
+        if (sent == 4) keys_submitted_ = Clock::now();
         if (sent < 2) submitted_ = false;
         if (sent != 4)
         {
@@ -390,7 +483,7 @@ public:
             measured_send_input(2, keys + 2, send_input_);
             if (!submitted_) { (void)restore(); return fail("Unicode paste: key delivery failed; not retried"); }
         }
-        const ULONGLONG deadline = GetTickCount64() + 1000;
+        const ULONGLONG deadline = GetTickCount64() + (short_read_wait ? 160 : 1000);
         while (GetTickCount64() < deadline)
         {
             MSG message{};
@@ -403,9 +496,16 @@ public:
             if (!published_)
                 return fail(restore_failed_ ? "Unicode paste consumed; clipboard restoration incomplete; not retried" :
                     "Unicode paste outcome unknown: clipboard changed; no input retried");
+            if (short_read_wait && !text_ && !consumed_) break;
             MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
-        const bool available = materialize();
+        // WM_RENDERFORMAT may have transferred the text while the reader still holds the clipboard open.
+        const bool already_rendered = short_read_wait && !text_ && published_ &&
+            GetClipboardOwner() == window_ && GetClipboardSequenceNumber() == sequence_;
+        const bool available = already_rendered || materialize();
+        if (short_read_wait && available && sent == 4)
+            return {true, InputPath::SendInput,
+                "Unicode paste keys delivered; target read unconfirmed; transcription retained on clipboard; " + snapshot_detail_};
         return fail(available ?
             "Unicode paste outcome unknown: target read not confirmed; Unicode text kept on clipboard; not retried" :
             "Unicode paste outcome unknown: clipboard could not be completed; not retried");
@@ -634,19 +734,11 @@ private:
     bool requires_ole_ = false;
     bool ole_restore_attempted_ = false;
     SendInputObservation send_input_;
+    std::optional<Clock::time_point> keys_submitted_;
 };
 
-InsertResult send_unicode(const std::wstring &text, WindowIdentity target)
+std::vector<INPUT> unicode_key_events(const std::wstring &text)
 {
-    if (!foreground_matches(target))
-        return {false, InputPath::None, "foreground window changed; input cancelled"};
-    InsertResult result;
-    describe_control(result, target);
-    if (result.modifiers != 0)
-    {
-        result.detail = "modifier keys are still held; no input sent";
-        return result;
-    }
     std::vector<INPUT> events;
     events.reserve(text.size() * 2);
     for (const wchar_t ch : text)
@@ -659,6 +751,21 @@ InsertResult send_unicode(const std::wstring &text, WindowIdentity target)
         event.ki.dwFlags |= KEYEVENTF_KEYUP;
         events.push_back(event);
     }
+    return events;
+}
+
+InsertResult send_unicode(const std::wstring &text, WindowIdentity target, Clock::time_point input_started)
+{
+    if (!foreground_matches(target))
+        return {false, InputPath::None, "foreground window changed; input cancelled"};
+    InsertResult result;
+    describe_control(result, target);
+    if (result.modifiers != 0)
+    {
+        result.detail = "modifier keys are still held; no input sent";
+        return result;
+    }
+    auto events = unicode_key_events(text);
     if (!foreground_matches(target))
         return {false, InputPath::None, "foreground window changed; input cancelled"};
     result.modifiers = pressed_modifiers();
@@ -669,6 +776,7 @@ InsertResult send_unicode(const std::wstring &text, WindowIdentity target)
     }
     SendInputObservation observation;
     const UINT sent = measured_send_input(static_cast<UINT>(events.size()), events.data(), observation);
+    if (sent == events.size()) result.delivery_ms = elapsed_ms(input_started);
     const DWORD error = sent == events.size() ? ERROR_SUCCESS : GetLastError();
     if (sent != events.size())
     {
@@ -687,23 +795,147 @@ InsertResult send_unicode(const std::wstring &text, WindowIdentity target)
     return result;
 }
 
-InsertResult send_text_fallback(const std::wstring &text, WindowIdentity target,
-                                detail::ClipboardSnapshotWorker *snapshots = nullptr)
+struct UnicodePacing
 {
-    if (clipboard_input_process(target.pid))
+    std::size_t characters_per_batch;
+    std::size_t batches_per_focus_check;
+};
+
+constexpr UnicodePacing wechat_unicode_pacing{1, 8};
+constexpr UnicodePacing chatgpt_unicode_pacing{8, 1};
+
+class PacedFocusChecks
+{
+public:
+    bool confirm_wechat(WindowIdentity target, const std::vector<int> &expected)
     {
-        const auto started = Clock::now();
-        InsertResult result;
-        {
-            ClipboardPaste paste(target, snapshots);
-            result = paste.insert(text);
-            paste.copy_observation(result);
-        }
-        result.clipboard_attempted = true;
-        result.clipboard_ms = elapsed_ms(started);
-        return result;
+        return matches(wechat_.capture_focus(target.window, target.pid, target.focus, true, expected), expected);
     }
-    return send_unicode(text, target);
+
+    bool confirm_chatgpt(WindowIdentity target, const std::vector<int> &expected)
+    {
+        return matches(chatgpt_.capture_focus(target.window, target.pid, target.focus, false, expected), expected);
+    }
+
+private:
+    static bool matches(const std::shared_future<std::vector<int>> &current, const std::vector<int> &expected)
+    {
+        return current.valid() && current.wait_for(focused_editor_lookup_wait) == std::future_status::ready &&
+            current.get() == expected;
+    }
+
+    // A stalled provider in either editor must not block checks in the other.
+    detail::InputObservationWorker wechat_;
+    detail::InputObservationWorker chatgpt_;
+};
+
+template <class ConfirmFocus>
+InsertResult send_paced_unicode(const std::wstring &text, WindowIdentity target, UnicodePacing pacing,
+                                const ConfirmFocus &confirm_focus, const std::atomic_bool *stopping = nullptr,
+                                Clock::time_point input_started = Clock::now())
+{
+    constexpr auto batch_interval = std::chrono::milliseconds(8);
+    auto events = unicode_key_events(text);
+    InsertResult result;
+    result.path = InputPath::SendInput;
+    describe_control(result, target);
+    SendInputObservation observation;
+    std::size_t offset = 0;
+    const auto is_stopping = [stopping] { return stopping && stopping->load(std::memory_order_relaxed); };
+    for (std::size_t batch = 0; offset < events.size(); ++batch)
+    {
+        UINT count = 0;
+        for (std::size_t character = 0; character < pacing.characters_per_batch && offset + count < events.size(); ++character)
+        {
+            const std::size_t next = offset + count;
+            const bool pair = events.size() - next >= 4 && IS_SURROGATE_PAIR(
+                events[next].ki.wScan, events[next + 2].ki.wScan);
+            count += pair ? 4 : 2;
+        }
+        const bool focus_confirmed = !is_stopping() &&
+            (batch % pacing.batches_per_focus_check != 0 || confirm_focus());
+        if (is_stopping() || !focus_confirmed || !foreground_matches(target) || pressed_modifiers() != 0)
+        {
+            result.detail = is_stopping() ? "paced Unicode delivery stopped with Voice" :
+                "paced Unicode delivery stopped: editor focus or modifiers changed";
+            break;
+        }
+        // Send a short batch together, then let the editor consume its key events.
+        const UINT sent = measured_send_input(count, events.data() + offset, observation);
+        if (sent != count)
+        {
+            result.detail = code_detail("paced Unicode SendInput", GetLastError());
+            if (sent % 2 != 0)
+                measured_send_input(1, events.data() + offset + sent, observation);
+            break;
+        }
+        offset += count;
+        if (offset < events.size()) std::this_thread::sleep_for(batch_interval);
+    }
+    result.ok = offset == events.size();
+    if (result.ok)
+    {
+        result.delivery_ms = elapsed_ms(input_started);
+        result.detail = "paced Unicode events delivered; target text not verified";
+    }
+    copy_send_input_observation(result, observation);
+    return result;
+}
+
+InsertResult paste_text(const std::wstring &text, WindowIdentity target, detail::ClipboardSnapshotWorker *snapshots,
+                        bool short_read_wait = false, bool *snapshot_failed = nullptr,
+                        Clock::time_point input_started = Clock::now(), const std::function<bool()> &confirm_focus = {})
+{
+    const auto started = Clock::now();
+    InsertResult result;
+    bool failed_before_publish = false;
+    {
+        ClipboardPaste paste(target, snapshots);
+        result = paste.insert(text, short_read_wait, failed_before_publish, confirm_focus);
+        paste.copy_observation(result, input_started);
+    }
+    if (snapshot_failed) *snapshot_failed = failed_before_publish;
+    result.clipboard_attempted = true;
+    result.clipboard_ms = elapsed_ms(started);
+    return result;
+}
+
+template <class ConfirmFocus>
+InsertResult paste_wechat_text(const std::wstring &text, WindowIdentity target,
+                               detail::ClipboardSnapshotWorker &snapshots, const ConfirmFocus &confirm_focus,
+                               const std::atomic_bool *stopping = nullptr,
+                               Clock::time_point input_started = Clock::now())
+{
+    bool snapshot_failed = false;
+    auto paste = paste_text(text, target, &snapshots, true, &snapshot_failed, input_started, confirm_focus);
+    if (!snapshot_failed) return paste;
+
+    // Snapshot failure happens before either the clipboard or draft is modified.
+    auto result = send_paced_unicode(text, target, wechat_unicode_pacing, confirm_focus, stopping, input_started);
+    result.clipboard_attempted = paste.clipboard_attempted;
+    result.clipboard_ms = paste.clipboard_ms;
+    result.detail = "WeChat Unicode fallback: " + result.detail + "; " + paste.detail;
+    return result;
+}
+
+InsertResult send_text_fallback(const std::wstring &text, WindowIdentity target,
+                                Clock::time_point input_started, detail::ClipboardSnapshotWorker *snapshots = nullptr)
+{
+    return clipboard_input_process(target.pid) ? paste_text(text, target, snapshots, false, nullptr, input_started)
+                                               : send_unicode(text, target, input_started);
+}
+
+bool needs_paced_chatgpt_input(std::size_t text_size, const Target *target, std::string_view control_class,
+                               const detail::InputObservationWorker::Ticket &observation)
+{
+    constexpr std::size_t long_text_units = 100;
+    if (text_size < long_text_units || !target || !observation || control_class != "Chrome_WidgetWin_1" ||
+        _stricmp(target->process.c_str(), "ChatGPT.exe") != 0)
+        return false;
+    std::lock_guard lock(observation->mutex);
+    return !observation->expected_focus.empty() && observation->writable_focus && !observation->cancelled.load() &&
+        observation->evidence.automation_control_type == UIA_EditControlTypeId &&
+        observation->evidence.focus_reason == "writable_value";
 }
 
 bool validate_text(std::string_view text, std::wstring &converted, InsertResult &error)
@@ -733,7 +965,8 @@ struct AutomationString
     ~AutomationString() { SysFreeString(value); }
 };
 
-InsertResult attempt_uia(const std::wstring &text, WindowIdentity target, const std::shared_ptr<Job> &job)
+InsertResult attempt_uia(const std::wstring &text, WindowIdentity target, const std::shared_ptr<Job> &job,
+                         Clock::time_point input_started)
 {
     ComPtr<IUIAutomation> automation;
     HRESULT status = CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER,
@@ -783,10 +1016,26 @@ InsertResult attempt_uia(const std::wstring &text, WindowIdentity target, const 
     }
     status = path == InputPath::UiaValue ? value->SetValue(input.value)
                                         : legacy->SetValue(input.value);
+    const auto delivery_ms = SUCCEEDED(status) ? elapsed_ms(input_started) : -1.0;
     if (definitely_not_written(status)) job->writing.store(false);
-    return {SUCCEEDED(status), path, SUCCEEDED(status) ? "focused control value set" :
+    InsertResult result{SUCCEEDED(status), path, SUCCEEDED(status) ? "focused control value set" :
         code_detail("UIA SetValue", static_cast<unsigned long>(status))};
+    result.delivery_ms = delivery_ms;
+    return result;
 }
+}
+
+bool detail::wechat_input_host_focus(HWND window, DWORD pid, HWND focus)
+{
+    if (!focus || (focus != window && !IsChild(window, focus)) || !foreground_matches({window, pid, focus}))
+        return false;
+    wchar_t class_name[32]{};
+    DWORD focus_pid = 0;
+    const int length = GetClassNameW(focus, class_name, 32);
+    if (length <= 0 || GetWindowThreadProcessId(focus, &focus_pid) == 0 || focus_pid != pid ||
+        !wechat_process(input_process_name(pid))) return false;
+    const std::wstring_view host(class_name, static_cast<std::size_t>(length));
+    return host == L"Qt51514QWindowIcon" || host == L"Chrome_WidgetWin_0";
 }
 
 InputPath choose_input_path(bool value_writable, bool legacy_writable) noexcept
@@ -806,44 +1055,90 @@ InputPath choose_input_path(bool value_writable, bool legacy_writable, std::stri
 
 struct TextInput::Impl
 {
+    explicit Impl(const std::atomic_bool *stop_flag) : stopping(stop_flag) {}
+
+    const std::atomic_bool *const stopping;
     std::mutex operation;
     detail::ClipboardSnapshotWorker clipboard_snapshots;
     detail::InputObservationWorker observations;
+    PacedFocusChecks paced_focus_checks;
     std::mutex focus_capture;
     detail::InputObservationWorker focus_observations;
     std::shared_ptr<Job> job;
     std::future<InsertResult> result;
     std::thread worker;
 
-    InsertResult deliver(const std::wstring &text, WindowIdentity target,
-                         const Target *focused_target = nullptr, bool allow_terminal = false)
+    InsertResult deliver(const std::wstring &text, WindowIdentity target, Clock::time_point started,
+                         const Target *focused_target = nullptr, InputScope scope = InputScope::AnyTarget)
     {
         if (!target.focus) target.focus = native_focus(target);
         if (!foreground_matches(target))
-            return {false, InputPath::None, "focused editor changed; no input sent"};
+        {
+            InsertResult rejected{false, InputPath::None, "focused editor changed; no input sent"};
+            rejected.focus_reason = "focus_changed";
+            return rejected;
+        }
         InsertResult control;
         describe_control(control, target);
         const auto native = focused_target ? native_editable(target) : std::nullopt;
-        if (native == false) return {false, InputPath::None, "当前输入框为只读、密码或不可用状态"};
+        if (native == false)
+        {
+            control.detail = "当前输入框为只读、密码或不可用状态";
+            control.focus_reason = "native_editor_restricted";
+            return control;
+        }
+        if (native == true) control.focus_reason = "writable_native_edit";
         const bool verify_focus = focused_target && !native.has_value();
+        const bool allow_terminal = focused_target &&
+            (scope == InputScope::FocusedEditOrTerminal || scope == InputScope::FocusedEditOrTerminalOrWeChat) &&
+            _stricmp(focused_target->process.c_str(), "WindowsTerminal.exe") == 0;
+        const bool allow_wechat = verify_focus && wechat_paste_window(scope, target);
         std::vector<int> expected_focus;
         if (verify_focus)
         {
             const auto &captured = focused_target->automation_focus;
-            if (captured.valid() && captured.wait_for(std::chrono::milliseconds(50)) == std::future_status::ready)
+            if (captured.valid() && captured.wait_for(focused_editor_lookup_wait) == std::future_status::ready)
                 expected_focus = captured.get();
-            if (expected_focus.empty()) return {false, InputPath::None, "结束录音时未能确认输入框"};
+            if (expected_focus.empty())
+            {
+                control.detail = "结束录音时未能确认输入框";
+                control.verification_reason = "release_focus_unavailable";
+                control.focus_reason = control.verification_reason;
+                return control;
+            }
         }
         detail::InputObservationWorker::Ticket ticket;
         if (!job) ticket = observations.begin(text, target.window, target.pid, target.focus,
-                                              std::move(expected_focus), allow_terminal);
+                                              std::move(expected_focus), allow_terminal, allow_wechat);
         if (verify_focus && !observations.permits_input(ticket))
         {
-            (void)observations.finish(ticket, false);
-            return {false, InputPath::None, "输入框已切换，或未能确认输入框可编辑"};
+            const auto evidence = observations.finish(ticket, false);
+            control.detail = "输入框已切换，或未能确认输入框可编辑";
+            control.verification_attempted = static_cast<bool>(ticket);
+            control.verification_before_ms = evidence.before_ms;
+            control.verification_reason = evidence.reason;
+            control.focus_reason = evidence.focus_reason.empty() ? evidence.reason : evidence.focus_reason;
+            control.automation_control_type = evidence.automation_control_type;
+            return control;
         }
         InsertResult outcome;
-        try { outcome = send_text_fallback(text, target, &clipboard_snapshots); }
+        try
+        {
+            if (allow_wechat)
+            {
+                outcome = paste_wechat_text(text, target, clipboard_snapshots, [&] {
+                    return paced_focus_checks.confirm_wechat(target, ticket->expected_focus);
+                }, stopping, started);
+            }
+            else if (needs_paced_chatgpt_input(text.size(), focused_target, control.control_class, ticket))
+            {
+                // The composer can report a text mismatch after a successful bulk send.
+                outcome = send_paced_unicode(text, target, chatgpt_unicode_pacing, [&] {
+                    return paced_focus_checks.confirm_chatgpt(target, ticket->expected_focus);
+                }, stopping, started);
+            }
+            else outcome = send_text_fallback(text, target, started, &clipboard_snapshots);
+        }
         catch (...)
         {
             (void)observations.finish(ticket, false);
@@ -858,6 +1153,8 @@ struct TextInput::Impl
         outcome.verification_before_ms = evidence.before_ms;
         outcome.verification_after_ms = evidence.after_ms;
         outcome.verification_reason = evidence.reason;
+        outcome.focus_reason = evidence.focus_reason.empty() ? std::move(control.focus_reason) : evidence.focus_reason;
+        outcome.automation_control_type = evidence.automation_control_type;
         outcome.font_name = utf8(evidence.font_name);
         if (outcome.ok)
         {
@@ -912,7 +1209,7 @@ struct TextInput::Impl
     }
 };
 
-TextInput::TextInput() : impl_(std::make_unique<Impl>()) {}
+TextInput::TextInput(const std::atomic_bool *stopping) : impl_(std::make_unique<Impl>(stopping)) {}
 TextInput::~TextInput() = default;
 
 Target foreground_target()
@@ -953,6 +1250,95 @@ Target TextInput::capture_focused_target()
     return target;
 }
 
+LiveDraftResult TextInput::update_live_draft(std::string_view text, const Target &start_target, LiveDraft &draft)
+{
+    if (draft.stopped_) return draft.result_;
+    const auto stop = [&draft](LiveDraftResult result) {
+        draft.stopped_ = true;
+        return draft.result_ = result;
+    };
+    const auto unavailable = [&]() {
+        return stop(draft.may_have_written_ ? LiveDraftResult::LostOwnership : LiveDraftResult::Unsupported);
+    };
+    if (text.empty() && !draft.may_have_written_) return LiveDraftResult::Unsupported;
+
+    const WindowIdentity target{reinterpret_cast<HWND>(start_target.native_window), start_target.pid,
+        reinterpret_cast<HWND>(start_target.native_focus)};
+    if (!target.focus || !foreground_matches(target)) return stop(LiveDraftResult::LostOwnership);
+    if (draft.may_have_written_ && (draft.window_ != start_target.native_window ||
+        draft.focus_ != start_target.native_focus || draft.pid_ != start_target.pid))
+        return stop(LiveDraftResult::LostOwnership);
+
+    const auto kind = native_edit(target.focus);
+    DWORD focus_pid = 0;
+    GetWindowThreadProcessId(target.focus, &focus_pid);
+    if ((kind != NativeEdit::Edit && kind != NativeEdit::RichEdit) ||
+        focus_pid != target.pid || focus_pid == GetCurrentProcessId() ||
+        !IsWindowUnicode(target.focus) || !IsWindowEnabled(target.focus) ||
+        !live_edit_writable(target) || pressed_modifiers() != 0) return unavailable();
+
+    InsertResult invalid;
+    std::wstring converted;
+    if (!text.empty() && !validate_text(text, converted, invalid)) return unavailable();
+    for (wchar_t &ch : converted)
+        if (ch < 0x20 || ch == 0x7f) ch = L' ';
+    if (converted.find(L'\ufffc') != std::wstring::npos) return unavailable();
+
+    std::unique_lock lock(impl_->operation, std::try_to_lock);
+    if (!lock.owns_lock() || (impl_->job && !impl_->complete())) return unavailable();
+
+    const auto observed = observe_live_edit(target, kind);
+    if (!observed) return unavailable();
+    if (observed->selection.begin != observed->selection.end) return unavailable();
+
+    if (!draft.may_have_written_)
+    {
+        draft.window_ = start_target.native_window;
+        draft.focus_ = start_target.native_focus;
+        draft.pid_ = start_target.pid;
+        draft.begin_ = draft.end_ = observed->selection.begin;
+    }
+    else if (observed->text != draft.control_text_ || observed->selection.end != draft.end_)
+        return stop(LiveDraftResult::LostOwnership);
+
+    const auto draft_length = draft.end_ - draft.begin_;
+    const auto previous = std::wstring_view(observed->text).substr(draft.begin_, draft_length);
+    if (previous == converted)
+        return LiveDraftResult::Updated;
+    const auto next_length = observed->text.size() - draft_length + converted.size();
+    DWORD_PTR limit = 0, ignored = 0;
+    if (next_length > detail::maximum_verification_text_units ||
+        !live_edit_message(target.focus, EM_GETLIMITTEXT, 0, 0, limit) || next_length > limit ||
+        !foreground_matches(target) || pressed_modifiers() != 0) return unavailable();
+    auto expected = observed->text;
+    expected.replace(draft.begin_, draft_length, converted);
+
+    const bool append = std::wstring_view(converted).starts_with(previous);
+    const auto replace_begin = append ? draft.end_ : draft.begin_;
+    const auto *replacement = converted.c_str() + (append ? draft_length : 0);
+    if (replace_begin != draft.end_ && !live_edit_message(target.focus, EM_SETSEL, replace_begin, draft.end_, ignored))
+        return unavailable();
+    const auto selected = observe_live_edit(target, kind);
+    if (!selected || selected->text != observed->text || selected->selection.begin != replace_begin ||
+        selected->selection.end != draft.end_ || !live_edit_writable(target) ||
+        !foreground_matches(target) || pressed_modifiers() != 0) return unavailable();
+
+    // A timeout after delivery begins cannot prove that the control did not
+    // write. Record the attempt so the final action never appends a duplicate.
+    draft.may_have_written_ = true;
+    if (!live_edit_message(target.focus, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(replacement), ignored))
+        return stop(LiveDraftResult::LostOwnership);
+
+    const auto after = observe_live_edit(target, kind);
+    const auto caret = draft.begin_ + converted.size();
+    if (!after || after->text != expected || after->selection.begin != caret || after->selection.end != caret)
+        return stop(LiveDraftResult::LostOwnership);
+
+    draft.control_text_ = std::move(expected);
+    draft.end_ = caret;
+    return LiveDraftResult::Updated;
+}
+
 InsertResult insert_text(std::string_view text)
 {
     const auto started = Clock::now();
@@ -963,7 +1349,7 @@ InsertResult insert_text(std::string_view text)
     if (!target) return finish_input({false, InputPath::None, "no foreground window"}, started);
     DWORD pid = 0;
     GetWindowThreadProcessId(target, &pid);
-    return finish_input(send_text_fallback(converted, {target, pid}), started);
+    return finish_input(send_text_fallback(converted, {target, pid}, started), started);
 }
 
 InsertResult TextInput::insert(std::string_view text, std::string_view routing)
@@ -989,9 +1375,17 @@ InsertResult TextInput::insert(std::string_view text, const Target &expected, st
     const WindowIdentity target{reinterpret_cast<HWND>(expected.native_window), expected.pid,
         reinterpret_cast<HWND>(expected.native_focus)};
     if (scope != InputScope::AnyTarget && !target.focus)
-        return finish_input({false, InputPath::None, "结束录音时没有聚焦的输入框"}, started);
+    {
+        InsertResult result{false, InputPath::None, "结束录音时没有聚焦的输入框"};
+        result.focus_reason = "release_focus_unavailable";
+        return finish_input(std::move(result), started);
+    }
     if (!foreground_matches(target))
-        return finish_input({false, InputPath::None, "foreground window changed; input cancelled"}, started);
+    {
+        InsertResult result{false, InputPath::None, "foreground window changed; input cancelled"};
+        result.focus_reason = "focus_changed";
+        return finish_input(std::move(result), started);
+    }
     if (scope != InputScope::AnyTarget)
     {
         if (impl_->job && impl_->complete()) (void)impl_->collect();
@@ -999,15 +1393,13 @@ InsertResult TextInput::insert(std::string_view text, const Target &expected, st
             return finish_input({false, InputPath::None, "上一次输入仍在检查中"}, started);
         for (wchar_t &ch : converted)
             if (ch < 0x20 || ch == 0x7f) ch = L' ';
-        const bool allow_terminal = scope == InputScope::FocusedEditOrTerminal &&
-            _stricmp(expected.process.c_str(), "WindowsTerminal.exe") == 0;
-        return finish_input(impl_->deliver(converted, target, &expected, allow_terminal), started);
+        return finish_input(impl_->deliver(converted, target, started, &expected, scope), started);
     }
     if (impl_->observations.busy())
     {
         if (routing == "uia")
             return finish_input({false, InputPath::None, "previous readback still pending; forced UIA not started"}, started);
-        auto delivered = impl_->deliver(converted, target);
+        auto delivered = impl_->deliver(converted, target, started);
         delivered.verification_reason = "previous_readback_pending";
         return finish_input(std::move(delivered), started);
     }
@@ -1020,11 +1412,11 @@ InsertResult TextInput::insert(std::string_view text, const Target &expected, st
             return finish_input({false, InputPath::None, "previous UIA write still pending; no new input sent"}, started);
         if (routing == "uia")
             return finish_input({false, InputPath::None, "previous UIA lookup still pending; forced UIA not retried"}, started);
-        InsertResult fallback = impl_->deliver(converted, target);
+        InsertResult fallback = impl_->deliver(converted, target, started);
         fallback.detail = "previous UIA lookup still pending; " + fallback.detail;
         return finish_input(std::move(fallback), started);
     }
-    if (routing == "sendinput") return finish_input(impl_->deliver(converted, target), started);
+    if (routing == "sendinput") return finish_input(impl_->deliver(converted, target, started), started);
     const auto uia_started = Clock::now();
     const auto finish_uia = [&](InsertResult result, double observed_ms, double worker_ms, bool timed_out = false) {
         result.uia_attempted = true;
@@ -1038,14 +1430,14 @@ InsertResult TextInput::insert(std::string_view text, const Target &expected, st
     impl_->result = job->promise.get_future();
     try
     {
-        impl_->worker = std::thread([job, converted, target] {
+        impl_->worker = std::thread([job, converted, target, started] {
         const auto worker_started = Clock::now();
         job->thread_id.store(GetCurrentThreadId());
         const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         CoEnableCallCancellation(nullptr);
         InsertResult attempt;
         try { attempt = job->cancelled.load() ? InsertResult{false, InputPath::None, "UIA cancelled"} :
-                        SUCCEEDED(com) ? attempt_uia(converted, target, job)
+                        SUCCEEDED(com) ? attempt_uia(converted, target, job, started)
                                        : InsertResult{false, InputPath::None, "COM initialization failed"}; }
         catch (...) { attempt = {false, InputPath::None, "UIA worker failed"}; }
         CoDisableCallCancellation(nullptr);
@@ -1072,7 +1464,7 @@ InsertResult TextInput::insert(std::string_view text, const Target &expected, st
             if (job->writing.load()) attempt.delivery = InputDelivery::Unknown;
             return finish_uia(std::move(attempt), observed_ms, worker_ms);
         }
-        InsertResult fallback = impl_->deliver(converted, target);
+        InsertResult fallback = impl_->deliver(converted, target, started);
         fallback.detail = attempt.detail + "; " + fallback.detail;
         return finish_uia(std::move(fallback), observed_ms, worker_ms);
     }
@@ -1089,7 +1481,7 @@ InsertResult TextInput::insert(std::string_view text, const Target &expected, st
     if (routing == "uia")
         return finish_uia({false, InputPath::None, "UIA lookup timed out; forced UIA did not send input"},
                           observed_ms, -1.0, true);
-    InsertResult fallback = impl_->deliver(converted, target);
+    InsertResult fallback = impl_->deliver(converted, target, started);
     fallback.detail = "UIA lookup timed out; " + fallback.detail;
     return finish_uia(std::move(fallback), observed_ms, -1.0, true);
 }

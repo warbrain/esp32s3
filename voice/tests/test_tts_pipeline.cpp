@@ -502,6 +502,88 @@ HMI_TEST(tts_pipeline_plays_first_segment_before_the_rest_are_generated)
     CHECK(statistics.first_audio_ms >= 0.0 && statistics.first_audio_ms < statistics.total_ms);
 }
 
+HMI_TEST(tts_sentence_segmentation_keeps_short_clauses_in_the_same_request)
+{
+    const auto first = std::string("你好，今天下午三点半开会，请提前准备资料。");
+    const auto second = std::string("散会后一起整理纪要。");
+    CHECK((split_tts_text(first + second, TtsSegmentation::Sentence) == std::vector<std::string>{first, second}));
+    CHECK(split_tts_text(first + second).size() > 2);
+}
+
+HMI_TEST(tts_pipeline_plays_native_chunks_before_the_segment_finishes)
+{
+    std::atomic<bool> first_playing{false};
+    std::vector<int> heard;
+    std::string error;
+    TtsPipelineStatistics statistics;
+    CHECK(run_tts_pipeline("你好。", {},
+        [&](const ReadAudio &read, std::string *detail, const std::function<bool()> &cancelled) {
+            return consume(read, detail, cancelled, [&](const hmi::audio::AudioBuffer &audio) {
+                heard.push_back(static_cast<int>(audio.samples.front()));
+                first_playing.store(true);
+            });
+        }, {}, &error, &statistics, {}, {},
+        [&](std::string_view, const TtsPcmSink &publish, std::string *) {
+            return publish(pcm(1)) && wait_until([&] { return first_playing.load(); }) && publish(pcm(2));
+        }));
+    CHECK((heard == std::vector<int>{1, 2}));
+    CHECK(statistics.generated_segments == 1);
+    CHECK(statistics.consumed_chunks == 2);
+    CHECK(statistics.first_audio_ms < statistics.total_ms);
+}
+
+HMI_TEST(tts_pipeline_does_not_retry_a_partly_played_segment)
+{
+    int recovery_attempts = 0;
+    std::string error;
+    TtsPipelineStatistics statistics;
+    CHECK(!run_tts_pipeline("你好。", {},
+        [](const ReadAudio &read, std::string *detail, const std::function<bool()> &cancelled) {
+            return consume(read, detail, cancelled);
+        }, {}, &error, &statistics, {},
+        [&](std::string_view) {
+            ++recovery_attempts;
+            return SegmentFailureReason::LengthLimit;
+        },
+        [](std::string_view, const TtsPcmSink &publish, std::string *detail) {
+            if (publish(pcm(1)) && detail) *detail = "stream ended early";
+            return false;
+        }));
+    CHECK(error == "stream ended early");
+    CHECK(recovery_attempts == 0);
+    CHECK(statistics.generated_segments == 1);
+}
+
+HMI_TEST(tts_pipeline_prefills_board_streams_and_drains_a_single_finished_chunk)
+{
+    for (const int chunk_count : {1, 2})
+    {
+        std::atomic<bool> first_queued{false}, first_read_checked{false};
+        std::vector<int> heard;
+        std::string error;
+        CHECK(run_tts_pipeline("你好。", {},
+            [&](const ReadAudio &read, std::string *detail, const std::function<bool()> &cancelled) {
+                if (!wait_until([&] { return first_queued.load(); })) return false;
+                hmi::audio::AudioBuffer audio;
+                const auto first_read = read(audio, detail);
+                first_read_checked.store(true);
+                CHECK(first_read == StreamRead::Pending);
+                if (first_read != StreamRead::Pending) return false;
+                return consume(read, detail, cancelled, [&](const hmi::audio::AudioBuffer &chunk) {
+                    heard.push_back(static_cast<int>(chunk.samples.front()));
+                });
+            }, {}, &error, nullptr, {}, {},
+            [&](std::string_view, const TtsPcmSink &publish, std::string *) {
+                if (!publish(pcm(1))) return false;
+                first_queued.store(true);
+                if (!wait_until([&] { return first_read_checked.load(); })) return false;
+                return chunk_count == 1 || publish(pcm(2));
+            }, true));
+        CHECK(heard.size() == static_cast<std::size_t>(chunk_count));
+        CHECK(!heard.empty() && heard.front() == 1 && heard.back() == chunk_count);
+    }
+}
+
 HMI_TEST(tts_pipeline_applies_backpressure_before_generating_a_third_queued_segment)
 {
     std::atomic<int> generated{0};

@@ -1,6 +1,7 @@
 #include "audiocpp_hmi.h"
 #include "audio_frontend.hpp"
 #include "native_telemetry.hpp"
+#include "engine/framework/audio/resampling.h"
 
 // HMI TELEMETRY: rename selected upstream implementations in this translation
 // unit so the public entry points below can measure them without changing the
@@ -35,7 +36,6 @@ audiocpp_status upstream_session_create_with_impl(
 #undef audiocpp_stream_finish
 #undef audiocpp_stream_reset
 
-#include "engine/framework/audio/utilities/hgtcrn.h"
 
 namespace {
 
@@ -141,6 +141,80 @@ audiocpp_status audiocpp_session_run(audiocpp_session * session, const audiocpp_
     return observe(upstream_session_run(session, request, out_result), operation);
 }
 
+audiocpp_status audiocpp_named_audio_to_16k_mono(audiocpp_result * result, size_t index) {
+    if (!result || index >= result->result.named_audio_outputs.size()) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "named output index is out of range");
+    }
+    auto & audio = result->result.named_audio_outputs[index].audio;
+    if (audio.channels != 1 || (audio.sample_rate != 8000 && audio.sample_rate != 16000)) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "expected a mono output at 8 or 16 kHz");
+    }
+    return guard([&] {
+        if (audio.sample_rate == 8000) {
+            audio.samples = engine::audio::resample_mono_torchaudio_sinc_hann(
+                audio.samples, audio.sample_rate, 16000);
+            audio.sample_rate = 16000;
+        }
+        return AUDIOCPP_OK;
+    });
+}
+
+audiocpp_status audiocpp_session_tts_stream_pcm(
+    audiocpp_session * session, const audiocpp_request * request,
+    audiocpp_tts_pcm_callback callback, void * context) {
+    if (session == nullptr || request == nullptr || callback == nullptr) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "session, request and callback must be non-null");
+    }
+    if (session->family != "voxcpm2") {
+        return fail(AUDIOCPP_ERR_NOT_AVAILABLE, "PCM streaming requires a VoxCPM2 session");
+    }
+    const auto mode_status = require_streaming(session);
+    if (mode_status != AUDIOCPP_OK) return mode_status;
+
+    const auto labels = read_labels(request);
+    engine::debug::DiagnosticOperation operation("stream_start", audiocpp_session_family(session),
+        labels.request_id, labels.segment_index, labels.attempt, labels.stage, labels.revision);
+    return observe(guard([&] {
+        auto & stream = session->streaming();
+        session->session->prepare(rt::build_preparation_request(request->request));
+
+        size_t delivered_samples = 0;
+        int sample_rate = 0;
+        int channels = 0;
+        struct StreamSinkReset {
+            rt::IStreamingVoiceTaskSession & stream;
+            ~StreamSinkReset() { stream.set_stream_event_sink({}); }
+        } reset_sink{stream};
+        stream.set_stream_event_sink([&](const rt::StreamEvent & event) {
+            for (const auto & chunk : event.named_audio_outputs) {
+                const auto & audio = chunk.audio;
+                if (audio.samples.empty()) continue;
+                if (audio.sample_rate <= 0 || audio.channels <= 0 ||
+                    audio.samples.size() % static_cast<size_t>(audio.channels) != 0) {
+                    throw std::runtime_error("VoxCPM2 emitted invalid PCM audio");
+                }
+                const auto frames = audio.samples.size() / static_cast<size_t>(audio.channels);
+                if (callback(context, audio.samples.data(), frames, audio.sample_rate, audio.channels) != 0) {
+                    throw std::runtime_error("TTS PCM callback stopped the stream");
+                }
+                delivered_samples += audio.samples.size();
+                sample_rate = audio.sample_rate;
+                channels = audio.channels;
+            }
+        });
+
+        stream.start_stream(request->request);
+        // Finalize the session and check the aggregate without replaying it.
+        const auto result = stream.finish_stream();
+        const auto & audio = result.audio_output;
+        if (delivered_samples == 0 || !audio || audio->samples.size() != delivered_samples ||
+            audio->sample_rate != sample_rate || audio->channels != channels) {
+            return fail(AUDIOCPP_ERR_RUNTIME, "VoxCPM2 returned incomplete PCM audio");
+        }
+        return AUDIOCPP_OK;
+    }), operation);
+}
+
 audiocpp_status audiocpp_stream_start(audiocpp_session * session, const audiocpp_request * request) {
     auto labels = read_labels(request);
     engine::debug::DiagnosticOperation operation("stream_start", audiocpp_session_family(session),
@@ -184,68 +258,14 @@ struct audiocpp_audio_frontend {
     explicit audiocpp_audio_frontend(const audiocpp_audio_frontend_config & config) : frontend(config) {}
 };
 
-struct audiocpp_hgtcrn {
-    std::unique_ptr<engine::audio::HgtcrnModel> model;
-};
-
-namespace {
-
-audiocpp_hgtcrn_statistics hgtcrn_statistics(const audiocpp_hgtcrn & handle) noexcept {
-    const auto source = handle.model->statistics();
-    audiocpp_hgtcrn_statistics measured{};
-    measured.struct_size = static_cast<uint32_t>(sizeof(measured));
-    measured.version = AUDIOCPP_HGTCRN_STATISTICS_VERSION;
-    measured.flags = AUDIOCPP_HGTCRN_READY;
-    if (source.succeeded) measured.flags |= AUDIOCPP_HGTCRN_SUCCEEDED;
-    if (source.failed) measured.flags |= AUDIOCPP_HGTCRN_FAILED;
-    measured.channels = 2;
-    measured.request_id = source.request_id;
-    measured.input_frames = source.input_frames;
-    measured.output_frames = source.output_frames;
-    measured.stft_frames = source.stft_frames;
-    measured.wpe_taps = source.wpe_taps;
-    measured.iva_iterations = source.iva_iterations;
-    measured.iva_speech_channel = source.iva_speech_channel;
-    measured.right_padding_frames = source.right_padding_frames;
-    measured.channel_correlation = source.channel_correlation;
-    measured.channel_rms_ratio = source.channel_rms_ratio;
-    measured.stft_ms = source.stft_ms;
-    measured.wpe_ms = source.wpe_ms;
-    measured.iva_ms = source.iva_ms;
-    measured.network_ms = source.network_ms;
-    measured.istft_ms = source.istft_ms;
-    measured.total_ms = source.total_ms;
-    return measured;
-}
-
-// HMI TELEMETRY: additional signal and processing metrics.
-void log_hgtcrn_statistics(const audiocpp_hgtcrn & handle) {
-    const auto measured = hgtcrn_statistics(handle);
-    engine::debug::timing_log_scalar("hgtcrn.flags", measured.flags);
-    engine::debug::timing_log_scalar("hgtcrn.input_frames", measured.input_frames);
-    engine::debug::timing_log_scalar("hgtcrn.output_frames", measured.output_frames);
-    engine::debug::timing_log_scalar("hgtcrn.stft_frames", measured.stft_frames);
-    engine::debug::timing_log_scalar("hgtcrn.wpe_taps", measured.wpe_taps);
-    engine::debug::timing_log_scalar("hgtcrn.iva_iterations", measured.iva_iterations);
-    engine::debug::timing_log_scalar("hgtcrn.iva_speech_channel", measured.iva_speech_channel);
-    engine::debug::timing_log_scalar("hgtcrn.right_padding_frames", measured.right_padding_frames);
-    engine::debug::timing_log_scalar("hgtcrn.channel_correlation", measured.channel_correlation);
-    engine::debug::timing_log_scalar("hgtcrn.channel_rms_ratio", measured.channel_rms_ratio);
-    engine::debug::timing_log_scalar("hgtcrn.stft_ms", measured.stft_ms);
-    engine::debug::timing_log_scalar("hgtcrn.wpe_ms", measured.wpe_ms);
-    engine::debug::timing_log_scalar("hgtcrn.iva_ms", measured.iva_ms);
-    engine::debug::timing_log_scalar("hgtcrn.network_ms", measured.network_ms);
-    engine::debug::timing_log_scalar("hgtcrn.istft_ms", measured.istft_ms);
-    engine::debug::timing_log_scalar("hgtcrn.total_ms", measured.total_ms);
-}
-
-}  // namespace
-
 audiocpp_status audiocpp_audio_frontend_create(
     const audiocpp_audio_frontend_config * config, audiocpp_audio_frontend ** out_frontend) {
     if (out_frontend != nullptr) *out_frontend = nullptr;
     if (config == nullptr || out_frontend == nullptr) {
         return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "config and out_frontend must be non-null");
+    }
+    if (config->struct_size >= sizeof(*config) && config->gtcrn_model_path && config->gtcrn_model_path[0] != '\0') {
+        return fail(AUDIOCPP_ERR_NOT_AVAILABLE, "GTCRN audio frontend processing is unavailable");
     }
     return guard([&] {
         // HMI TELEMETRY: native operation timing scope.
@@ -304,24 +324,16 @@ audiocpp_status audiocpp_audio_frontend_finish(audiocpp_audio_frontend * fronten
         if ((before.flags & AUDIOCPP_AUDIO_FRONTEND_FINISHED) != 0) return AUDIOCPP_OK;
         // HMI TELEMETRY: native operation timing scope.
         engine::debug::DiagnosticOperation operation("frontend_finish", "audio_frontend", std::to_string(before.request_id));
-        auto result = std::make_unique<audiocpp_result>();
-        result->result.audio_output = rt::AudioBuffer{};
-        auto & audio = *result->result.audio_output;
-        audio.sample_rate = 16000;
-        audio.channels = 1;
-        audio.samples = frontend->frontend.finish();
+        frontend->frontend.finish();
         const auto measured = frontend->frontend.statistics();
         engine::debug::timing_log_scalar("audio_frontend.input_frames", measured.input_frames);
         engine::debug::timing_log_scalar("audio_frontend.output_frames", measured.output_frames);
-        engine::debug::timing_log_scalar("audio_frontend.gtcrn_frames", measured.gtcrn_frames);
         engine::debug::timing_log_scalar("audio_frontend.vad_chunks", measured.vad_chunks);
         engine::debug::timing_log_scalar("audio_frontend.voiced_chunks", measured.voiced_chunks);
         engine::debug::timing_log_scalar("audio_frontend.uncertain_chunks", measured.uncertain_chunks);
         engine::debug::timing_log_scalar("audio_frontend.max_vad_probability", measured.max_vad_probability);
-        engine::debug::timing_log_scalar("audio_frontend.gtcrn_ms", measured.gtcrn_ms);
         engine::debug::timing_log_scalar("audio_frontend.vad_ms", measured.vad_ms);
         engine::debug::timing_log_scalar("audio_frontend.wall_ms", measured.wall_ms);
-        if (!audio.samples.empty()) *out_result = result.release();
         return AUDIOCPP_OK;
     });
 }
@@ -346,78 +358,23 @@ void audiocpp_audio_frontend_free(audiocpp_audio_frontend * frontend) {
     delete frontend;
 }
 
-audiocpp_status audiocpp_hgtcrn_create(const audiocpp_hgtcrn_config * config, audiocpp_hgtcrn ** out_hgtcrn) {
+// Deprecated H-GTCRN compatibility exports.
+audiocpp_status audiocpp_hgtcrn_create(const audiocpp_hgtcrn_config *, audiocpp_hgtcrn ** out_hgtcrn) {
     if (out_hgtcrn != nullptr) *out_hgtcrn = nullptr;
-    if (config == nullptr || out_hgtcrn == nullptr) {
-        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "config and out_hgtcrn must be non-null");
-    }
-    return guard([&] {
-        // HMI TELEMETRY: native operation timing scope.
-        engine::debug::DiagnosticOperation operation("hgtcrn_create", "hgtcrn", {}, {}, {}, "initialization");
-        if (config->struct_size < sizeof(*config) || config->reserved != 0) {
-            throw std::invalid_argument("H-GTCRN config size or reserved field is invalid");
-        }
-        if (config->model_path == nullptr || config->model_path[0] == '\0' || config->cpu_threads > 256) {
-            throw std::invalid_argument("H-GTCRN requires a model path and at most 256 CPU threads");
-        }
-#ifdef GGML_BACKEND_DL
-        load_library_backends();
-#endif
-        engine::core::BackendConfig backend;
-        backend.type = engine::core::BackendType::Cpu;
-        backend.threads = config->cpu_threads == 0 ? 1 : static_cast<int>(config->cpu_threads);
-        auto handle = std::make_unique<audiocpp_hgtcrn>();
-        handle->model = std::make_unique<engine::audio::HgtcrnModel>(
-            std::filesystem::u8path(config->model_path), backend, config->max_frames);
-        *out_hgtcrn = handle.release();
-        return AUDIOCPP_OK;
-    }, AUDIOCPP_ERR_LOAD_FAILED);
+    return fail(AUDIOCPP_ERR_NOT_AVAILABLE, "H-GTCRN is unavailable in this SDK");
 }
 
 audiocpp_status audiocpp_hgtcrn_run(
-    audiocpp_hgtcrn * hgtcrn, const float * samples, size_t frames,
-    uint64_t request_id, audiocpp_result ** out_result) {
+    audiocpp_hgtcrn *, const float *, size_t, uint64_t, audiocpp_result ** out_result) {
     if (out_result != nullptr) *out_result = nullptr;
-    if (hgtcrn == nullptr || out_result == nullptr) {
-        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "hgtcrn and out_result must be non-null");
-    }
-    return guard([&] {
-        // HMI TELEMETRY: native operation timing scope.
-        engine::debug::DiagnosticOperation operation("hgtcrn_run", "hgtcrn", std::to_string(request_id));
-        auto result = std::make_unique<audiocpp_result>();
-        result->result.audio_output = rt::AudioBuffer{};
-        auto & audio = *result->result.audio_output;
-        audio.sample_rate = 16000;
-        audio.channels = 1;
-        try {
-            audio.samples = hgtcrn->model->run(samples, frames, request_id);
-        } catch (...) {
-            log_hgtcrn_statistics(*hgtcrn);
-            throw;
-        }
-        log_hgtcrn_statistics(*hgtcrn);
-        *out_result = result.release();
-        return AUDIOCPP_OK;
-    });
+    return fail(AUDIOCPP_ERR_NOT_AVAILABLE, "H-GTCRN is unavailable in this SDK");
 }
 
-audiocpp_status audiocpp_hgtcrn_get_statistics(
-    const audiocpp_hgtcrn * hgtcrn, audiocpp_hgtcrn_statistics * out_statistics) {
-    if (hgtcrn == nullptr || out_statistics == nullptr) {
-        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "hgtcrn and out_statistics must be non-null");
-    }
-    if (out_statistics->struct_size < sizeof(*out_statistics)) {
-        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "H-GTCRN statistics struct_size is too small");
-    }
-    return guard([&] {
-        const auto caller_size = out_statistics->struct_size;
-        *out_statistics = hgtcrn_statistics(*hgtcrn);
-        out_statistics->struct_size = caller_size;
-        return AUDIOCPP_OK;
-    });
+audiocpp_status audiocpp_hgtcrn_get_statistics(const audiocpp_hgtcrn *, audiocpp_hgtcrn_statistics *) {
+    return fail(AUDIOCPP_ERR_NOT_AVAILABLE, "H-GTCRN is unavailable in this SDK");
 }
 
-void audiocpp_hgtcrn_free(audiocpp_hgtcrn * hgtcrn) { delete hgtcrn; }
+void audiocpp_hgtcrn_free(audiocpp_hgtcrn *) {}
 
 // HMI LOGGING / TELEMETRY: process-wide leases and completed-operation snapshots.
 struct audiocpp_diagnostics {

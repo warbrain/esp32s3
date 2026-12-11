@@ -14,9 +14,7 @@ class Client;
 struct AudioPreprocessorConfig
 {
     bool vad_enabled = true;
-    bool denoise_enabled = false;
     std::filesystem::path vad_model;
-    std::filesystem::path denoise_model;
     float vad_threshold = 0.35f;
     int maximum_audio_seconds = 30;
 };
@@ -25,30 +23,31 @@ struct AudioPreprocessorStatistics
 {
     bool ready = false;
     bool vad_enabled = false;
-    bool denoise_enabled = false;
     bool failed = false;
     bool finished = false;
     bool raw_fallback = false;
     std::uint64_t request_id = 0;
     std::uint64_t input_frames = 0;
     std::uint64_t output_frames = 0;
-    std::uint64_t gtcrn_frames = 0;
     std::uint64_t vad_chunks = 0;
     std::uint64_t voiced_chunks = 0;
     std::uint64_t uncertain_chunks = 0;
     std::uint64_t voiced_frames = 0;
+    std::uint64_t last_possible_speech_end = 0;
     std::uint64_t pending_frames = 0;
     float latest_vad_probability = 0.0f;
     float max_vad_probability = 0.0f;
     bool speech_seen = false;
     bool speech_active = false;
-    double gtcrn_ms = 0.0;
     double vad_ms = 0.0;
     double wall_ms = 0.0;
 };
 
+// Final-only suffix policy for automatic captures. The streaming PCM stays intact.
+std::size_t retain_final_speech_frames(const AudioPreprocessorStatistics &stats, std::size_t frames) noexcept;
+
 // Owns one SDK frontend and its streaming state. Use only on the ASR worker.
-// Returned PCM keeps the complete input timeline, including final lookahead.
+// Returned PCM keeps the complete input timeline while VAD classifies speech.
 class AudioPreprocessor
 {
 public:

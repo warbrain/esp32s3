@@ -29,10 +29,18 @@ std::atomic<std::uintptr_t> focused_child{0};
 std::atomic<unsigned> sends{0};
 std::atomic<unsigned> event_count{0};
 std::vector<INPUT> sent_events;
+std::vector<UINT> sent_batch_sizes;
+unsigned partial_unicode_call = 0;
+std::atomic<unsigned> uia_create_calls{0};
+std::atomic_bool hold_next_uia_create{false}, uia_create_held{false}, release_uia_create{false};
 std::wstring process_image;
 std::wstring control_class = L"FixtureEdit";
 LONG_PTR control_style = 0;
 bool control_read_only = false;
+std::wstring edit_text;
+std::wstring edit_replacement;
+DWORD edit_begin = 0, edit_end = 0;
+unsigned edit_writes = 0, edit_selections = 0;
 std::map<UINT, HANDLE> clipboard;
 std::map<UINT, std::wstring> format_names;
 WNDPROC window_proc = nullptr;
@@ -50,7 +58,7 @@ bool paste_pending = false;
 UINT accepted_events = 4;
 std::atomic<ULONGLONG> tick{1000};
 std::wstring consumed_text;
-enum class PasteMode { Consume, Timeout, UserCopy, UnknownReader, ForeignReader, ReaderKeepsLock };
+enum class PasteMode { Consume, Timeout, UserCopy, UnknownReader, ForeignReader, ReaderKeepsLock, UnknownReaderKeepsLock };
 PasteMode paste_mode = PasteMode::Consume;
 unsigned reader_waits = 0;
 bool restored_before_reader_closed = false;
@@ -62,6 +70,7 @@ std::atomic<unsigned> ole_live_sources{0};
 std::atomic<ULONGLONG> ole_source_stream_position{~0ULL};
 std::atomic<bool> ole_get_blocked{false}, ole_get_release{false}, ole_get_waiting{false};
 std::atomic<bool> ole_get_failure{false}, ole_unknown_medium{false}, ole_change_during_capture{false};
+std::atomic<UINT> ole_bad_data_format{0};
 std::atomic<bool> ole_flush_blocked{false};
 std::atomic<bool> oversized_medium{false};
 BITMAP native_bitmap{};
@@ -167,7 +176,8 @@ DWORD WINAPI window_process(HWND window, LPDWORD value)
 }
 UINT WINAPI send(UINT count, LPINPUT events, int)
 {
-    ++sends;
+    const auto call = ++sends;
+    sent_batch_sizes.push_back(count);
     event_count += count;
     sent_events.insert(sent_events.end(), events, events + count);
     if (count == 4 && events[0].ki.wVk == VK_CONTROL && events[1].ki.wVk == 'V')
@@ -175,9 +185,23 @@ UINT WINAPI send(UINT count, LPINPUT events, int)
         paste_pending = true;
         return accepted_events;
     }
+    if (call == partial_unicode_call && events[0].ki.dwFlags == KEYEVENTF_UNICODE)
+    {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return 1;
+    }
     return count;
 }
-HRESULT WINAPI create_instance(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID *) { return E_NOTIMPL; }
+HRESULT WINAPI create_instance(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID *)
+{
+    ++uia_create_calls;
+    if (hold_next_uia_create.exchange(false))
+    {
+        uia_create_held = true;
+        release_uia_create.wait(false);
+    }
+    return E_NOTIMPL;
+}
 HANDLE WINAPI open_process(DWORD, BOOL, DWORD)
 {
     return process_image.empty() ? nullptr : reinterpret_cast<HANDLE>(600);
@@ -216,10 +240,49 @@ LONG_PTR WINAPI set_window_data(HWND, int, LONG_PTR value)
     const LONG_PTR previous = window_data; window_data = value; return previous;
 }
 LONG_PTR WINAPI get_window_data(HWND, int index) { return index == GWL_STYLE ? control_style : window_data; }
-LRESULT WINAPI send_message_timeout(HWND, UINT message, WPARAM, LPARAM, UINT, UINT, PDWORD_PTR result)
+LRESULT WINAPI send_message_timeout(HWND, UINT message, WPARAM wparam, LPARAM lparam, UINT, UINT, PDWORD_PTR result)
 {
-    if (message != 2140 || control_class != L"Scintilla") return 0;
-    *result = control_read_only;
+    if (message == 2140 && control_class == L"Scintilla")
+    {
+        *result = control_read_only;
+        return 1;
+    }
+    if (control_class != L"Edit") return 0;
+    *result = 0;
+    switch (message)
+    {
+    case EM_GETPASSWORDCHAR:
+        break;
+    case EM_GETLIMITTEXT:
+        *result = 4096;
+        break;
+    case EM_GETSEL:
+        *reinterpret_cast<DWORD *>(wparam) = edit_begin;
+        *reinterpret_cast<DWORD *>(lparam) = edit_end;
+        break;
+    case EM_SETSEL:
+        ++edit_selections;
+        edit_begin = static_cast<DWORD>(wparam);
+        edit_end = static_cast<DWORD>(lparam);
+        break;
+    case WM_GETTEXTLENGTH:
+        *result = edit_text.size();
+        break;
+    case WM_GETTEXT:
+        if (wparam <= edit_text.size()) return 0;
+        std::memcpy(reinterpret_cast<void *>(lparam), edit_text.c_str(), (edit_text.size() + 1) * sizeof(wchar_t));
+        *result = edit_text.size();
+        break;
+    case EM_REPLACESEL:
+        ++edit_writes;
+        edit_replacement = reinterpret_cast<const wchar_t *>(lparam);
+        edit_text.replace(edit_begin, edit_end - edit_begin, edit_replacement);
+        edit_begin += static_cast<DWORD>(edit_replacement.size());
+        edit_end = edit_begin;
+        break;
+    default:
+        return 0;
+    }
     return 1;
 }
 LRESULT WINAPI default_window_proc(HWND, UINT message, WPARAM, LPARAM)
@@ -358,13 +421,14 @@ BOOL WINAPI peek_message(LPMSG, HWND, UINT, UINT, UINT)
         }
         return FALSE;
     }
-    const HWND reader = paste_mode == PasteMode::UnknownReader ? nullptr :
+    const bool unknown_reader = paste_mode == PasteMode::UnknownReader || paste_mode == PasteMode::UnknownReaderKeepsLock;
+    const HWND reader = unknown_reader ? nullptr :
         paste_mode == PasteMode::ForeignReader ? reinterpret_cast<HWND>(700) : reinterpret_cast<HWND>(100);
     if (open_clipboard(reader))
     {
         const HANDLE memory = clipboard_data(CF_UNICODETEXT);
         if (memory) consumed_text = clipboard_text();
-        if (paste_mode == PasteMode::ReaderKeepsLock) reader_waits = 3;
+        if (paste_mode == PasteMode::ReaderKeepsLock || paste_mode == PasteMode::UnknownReaderKeepsLock) reader_waits = 3;
         else close_clipboard();
     }
     return FALSE;
@@ -382,8 +446,14 @@ void reset()
     focused_child = 0;
     sends = 0; event_count = 0;
     sent_events.clear();
+    sent_batch_sizes.clear();
+    partial_unicode_call = 0;
+    uia_create_calls = 0;
     process_image.clear();
     control_class = L"FixtureEdit"; control_style = 0; control_read_only = false;
+    edit_text.clear(); edit_replacement.clear();
+    edit_begin = edit_end = 0;
+    edit_writes = edit_selections = 0;
     free_clipboard();
     format_names = {{0xc010, L"HTML Format"}};
     window_proc = nullptr; window_data = 0;
@@ -397,6 +467,7 @@ void reset()
     ole_source_stream_position = ~0ULL;
     ole_get_blocked = ole_get_release = ole_get_waiting = false;
     ole_get_failure = ole_unknown_medium = ole_change_during_capture = false;
+    ole_bad_data_format = 0;
     ole_flush_blocked = false;
     oversized_medium = false;
     native_bitmap = {};
@@ -421,6 +492,7 @@ void reset()
 #define GetAsyncKeyState fake_input::key_state
 #define GetGUIThreadInfo fake_input::gui_thread_info
 #define IsWindow fake_input::is_window
+#define IsWindowEnabled fake_input::is_window
 #define IsWindowUnicode fake_input::is_unicode_window
 #define GetClassNameW fake_input::class_name
 #define RegisterClassW fake_input::register_class
@@ -504,6 +576,7 @@ public:
             while (!ole_get_release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         if (ole_get_failure.load()) return E_FAIL;
+        if (format->cfFormat == ole_bad_data_format.load()) return CLIPBRD_E_BAD_DATA;
         if (ole_unknown_medium.load()) { *out = {}; return S_OK; }
         if (ole_change_during_capture.exchange(false))
         {
@@ -683,7 +756,7 @@ int main()
     const auto direct = input.insert("hello", target, "sendinput");
     check(direct.ok && direct.path == InputPath::SendInput && fake_input::sends == 1 && fake_input::event_count == 10,
           "unchanged explicit target receives one complete Unicode event batch");
-    check(direct.total_ms >= direct.send_input_ms && direct.send_input_ms >= 0.0 &&
+    check(direct.total_ms >= direct.delivery_ms && direct.delivery_ms >= direct.send_input_ms && direct.send_input_ms >= 0.0 &&
           direct.send_input_attempted && direct.send_input_calls == 1 &&
           !direct.uia_attempted && direct.uia_ms == -1.0 && direct.uia_worker_ms == -1.0 &&
           !direct.clipboard_attempted && direct.clipboard_ms == -1.0,
@@ -695,8 +768,28 @@ int main()
     Target changed_child = target;
     changed_child.native_focus = 101;
     const auto wrong_child = input.insert("hello", changed_child, "sendinput");
-    check(!wrong_child.ok && wrong_child.delivery == InputDelivery::NotSent && fake_input::sends == 0,
+    check(!wrong_child.ok && wrong_child.delivery == InputDelivery::NotSent && wrong_child.delivery_ms == -1.0 &&
+          wrong_child.focus_reason == "focus_changed" && fake_input::sends == 0,
           "same top-level window with another focused child cannot receive stale text");
+    fake_input::reset();
+    fake_input::focused_child = changed_child.native_focus;
+    fake_input::control_class = L"Edit";
+    fake_input::edit_text = L"[]";
+    fake_input::edit_begin = fake_input::edit_end = 1;
+    LiveDraft draft;
+    check(input.update_live_draft("周五", changed_child, draft) == LiveDraftResult::Updated &&
+          fake_input::edit_text == L"[周五]", "a native draft starts at the existing caret");
+    check(input.update_live_draft("周五开会", changed_child, draft) == LiveDraftResult::Updated &&
+          fake_input::edit_text == L"[周五开会]" && fake_input::edit_replacement == L"开会" &&
+          fake_input::edit_writes == 2 && fake_input::edit_selections == 0,
+          "an extending draft appends only the new suffix");
+    check(input.update_live_draft("周一开会。", changed_child, draft) == LiveDraftResult::Updated &&
+          fake_input::edit_text == L"[周一开会。]" && fake_input::edit_writes == 3 && fake_input::edit_selections == 1,
+          "a final correction replaces only the owned draft");
+    fake_input::edit_text.replace(0, 1, L"(");
+    check(input.update_live_draft("周一开会！", changed_child, draft) == LiveDraftResult::LostOwnership &&
+          fake_input::edit_writes == 3 && fake_input::edit_text == L"(周一开会。]",
+          "a changed editor buffer keeps the user's text");
     fake_input::reset();
     fake_input::focused_child = 101;
     check(!input.insert("你好", target, "sendinput", InputScope::FocusedEdit).ok && fake_input::sends == 0,
@@ -706,8 +799,64 @@ int main()
           unavailable_focus.automation_focus.wait_for(std::chrono::seconds(1)) == std::future_status::ready &&
           unavailable_focus.automation_focus.get().empty(),
           "failed UIA lookup publishes unavailable release-time focus");
-    check(!input.insert("你好", unavailable_focus, "sendinput", InputScope::FocusedEdit).ok && fake_input::sends == 0,
+    const auto no_release_focus = input.insert("你好", unavailable_focus, "sendinput", InputScope::FocusedEdit);
+    check(!no_release_focus.ok && fake_input::sends == 0 &&
+          no_release_focus.verification_reason == "release_focus_unavailable" &&
+          no_release_focus.focus_reason == no_release_focus.verification_reason && no_release_focus.delivery_ms == -1.0,
           "board dictation skips a control with no editable focus evidence");
+    std::promise<std::vector<int>> captured_focus;
+    Target web_editor = changed_child;
+    fake_input::control_class = L"Chrome_WidgetWin_1";
+    web_editor.automation_focus = captured_focus.get_future().share();
+    captured_focus.set_value({1});
+    const auto no_provider = input.insert("你好", web_editor, "sendinput", InputScope::FocusedEdit);
+    check(no_provider.delivery == InputDelivery::NotSent && !no_provider.ok && fake_input::sends == 0 &&
+          no_provider.verification_attempted && no_provider.verification_before_ms >= 0.0 &&
+          no_provider.verification_reason == "focus_provider_unavailable" &&
+          no_provider.focus_reason == no_provider.verification_reason && no_provider.delivery_ms == -1.0 &&
+          no_provider.automation_control_type == -1 && no_provider.control_class == "Chrome_WidgetWin_1",
+          "a Chromium window class is insufficient when the editable focus provider is unavailable");
+    const auto cancelled_focus = std::make_shared<detail::InputObservationWorker::Job>();
+    cancelled_focus->writable_focus = true;
+    check(detail::InputObservationWorker::permits_input(cancelled_focus), "live writable evidence permits input");
+    cancelled_focus->cancelled.store(true);
+    check(!detail::InputObservationWorker::permits_input(cancelled_focus),
+          "cancelled writable evidence cannot authorize a late input");
+    fake_input::reset();
+    fake_input::process_image = L"C:\\Tencent\\Weixin.exe";
+    fake_input::control_class = L"Qt51514QWindowIcon";
+    fake_input::focused_child = 100;
+    const WindowIdentity qt_window{reinterpret_cast<HWND>(100), 42, reinterpret_cast<HWND>(100)};
+    check(detail::wechat_input_host_focus(qt_window.window, qt_window.pid, qt_window.focus) &&
+          wechat_paste_window(InputScope::FocusedEditOrWeChat, qt_window) &&
+          wechat_paste_window(InputScope::FocusedEditOrTerminalOrWeChat, qt_window) &&
+          !wechat_paste_window(InputScope::FocusedEdit, qt_window),
+          "WeChat input host supports the HUD while paste still requires explicit opt-in");
+    fake_input::control_class = L"QtOtherQWindowIcon";
+    check(!detail::wechat_input_host_focus(qt_window.window, qt_window.pid, qt_window.focus),
+          "WeChat compatibility only recognizes supported input host classes");
+    fake_input::process_image = L"C:\\Tencent\\WeChatAppEx.exe";
+    fake_input::control_class = L"Chrome_WidgetWin_0";
+    check(detail::wechat_input_host_focus(qt_window.window, qt_window.pid, qt_window.focus) &&
+          wechat_paste_window(InputScope::FocusedEditOrWeChat, qt_window),
+          "current WeChat renderer host is recognized for focused paste");
+    fake_input::process_image = L"C:\\Tencent\\Weixin.exe";
+    fake_input::control_class = L"Qt51514QWindowIcon";
+    const WindowIdentity qt_child{qt_window.window, qt_window.pid, reinterpret_cast<HWND>(101)};
+    fake_input::process_image += L".backup";
+    check(!wechat_paste_window(InputScope::FocusedEditOrWeChat, qt_window),
+          "WeChat compatibility requires the exact running executable name");
+    fake_input::process_image = L"C:\\Tencent\\WeChat.exe";
+    check(!wechat_paste_window(InputScope::FocusedEditOrWeChat, qt_child),
+          "WeChat compatibility cannot bypass focus checks for native child controls");
+    Target qt_target = web_editor;
+    qt_target.native_focus = 100;
+    const auto qt_no_provider = input.insert("你好", qt_target, "sendinput", InputScope::FocusedEditOrWeChat);
+    check(!qt_no_provider.ok && qt_no_provider.verification_reason == "focus_provider_unavailable" &&
+          fake_input::sends == 0 && fake_input::clipboard_opens == 0,
+          "WeChat opt-in still requires matching UI Automation focus before paste");
+    fake_input::reset();
+    fake_input::focused_child = 101;
     fake_input::control_class = L"Edit";
     fake_input::control_style = ES_PASSWORD;
     check(!input.insert("你好", changed_child, "sendinput", InputScope::FocusedEdit).ok && fake_input::sends == 0,
@@ -771,6 +920,7 @@ int main()
           fake_input::clipboard_text(0xc010) == L"<b>original rich text</b>",
           "confirmed target read restores every snapshotted text and HTML format");
     check(wechat.total_ms >= wechat.clipboard_ms && wechat.clipboard_ms >= wechat.send_input_ms &&
+          wechat.total_ms >= wechat.delivery_ms && wechat.delivery_ms >= wechat.send_input_ms &&
           wechat.send_input_ms >= 0.0 && wechat.clipboard_attempted && wechat.send_input_attempted &&
           wechat.send_input_calls == 1 && !wechat.uia_attempted && wechat.uia_ms == -1.0,
           "clipboard transaction and SendInput timings cover the same successful paste without a UIA attempt");
@@ -935,6 +1085,208 @@ int main()
               fake_input::clipboard_bytes(fake_input::ole_marker) == original,
               "GetData errors and unsupported media leave every old clipboard format untouched before any input");
     }
+
+    fake_input::reset();
+    fake_input::focused_child = 100;
+    {
+        const std::vector<int> expected_focus{1, 2};
+        PacedFocusChecks checks;
+        fake_input::uia_create_held = false;
+        fake_input::release_uia_create = false;
+        fake_input::hold_next_uia_create = true;
+        const bool chatgpt_confirmed = checks.confirm_chatgpt(qt_window, expected_focus);
+        const bool blocked = fake_input::uia_create_held && fake_input::uia_create_calls == 1;
+        const bool wechat_confirmed = checks.confirm_wechat(qt_window, expected_focus);
+        check(!chatgpt_confirmed && blocked && !wechat_confirmed && fake_input::uia_create_calls == 3,
+              "WeChat starts its own UIA lookup while a ChatGPT focus lookup is still stalled");
+        fake_input::release_uia_create = true;
+        fake_input::release_uia_create.notify_all();
+        check(fake_input::wait_ole([&] {
+            (void)checks.confirm_chatgpt(qt_window, expected_focus);
+            return fake_input::uia_create_calls >= 6;
+        }), "the stalled ChatGPT worker becomes available after its provider returns");
+    }
+
+    for (const bool ole_clipboard : {false, true})
+    {
+        fake_input::reset();
+        fake_input::focused_child = 100;
+        if (ole_clipboard) fake_input::prepare_ole();
+        else fake_input::clipboard[CF_UNICODETEXT] = fake_input::text_data(L"saved");
+        const auto original = fake_input::clipboard_text();
+        const auto sequence = fake_input::clipboard_sequence;
+        detail::ClipboardSnapshotWorker snapshots;
+        unsigned checks = 0;
+        bool checked_unlocked = false;
+        const auto rejected = paste_wechat_text(question_wide, qt_window, snapshots, [&] {
+            ++checks;
+            checked_unlocked = !fake_input::clipboard_open && fake_input::clipboard_opens >= 1 &&
+                (!ole_clipboard || fake_input::ole_gets >= 1);
+            return false;
+        });
+        check(!rejected.ok && rejected.detail.find("editor focus changed before clipboard change") != std::string::npos &&
+              checks == 1 && checked_unlocked && fake_input::sends == 0 && fake_input::empties == 0 &&
+              fake_input::ole_sets == 0 && fake_input::clipboard_sequence == sequence &&
+              fake_input::clipboard_text() == original,
+              "WeChat reconfirms the editor after snapshot without holding or changing the clipboard");
+
+        const auto accepted = paste_wechat_text(question_wide, qt_window, snapshots, [&] {
+            ++checks;
+            return !fake_input::clipboard_open;
+        });
+        check(accepted.ok && checks == 2 && fake_input::sends == 1 &&
+              fake_input::consumed_text == question_wide && fake_input::clipboard_text() == original,
+              "WeChat completes one paste and restores the clipboard when the editor still matches");
+    }
+
+    fake_input::reset();
+    fake_input::focused_child = 100;
+    fake_input::clipboard[CF_UNICODETEXT] = fake_input::text_data(L"saved");
+    {
+        detail::ClipboardSnapshotWorker snapshots;
+        const auto rejected = paste_wechat_text(question_wide, qt_window, snapshots, [&] {
+            if (!fake_input::open_clipboard(reinterpret_cast<HWND>(700))) return false;
+            fake_input::empty_clipboard();
+            fake_input::set_clipboard_data(CF_UNICODETEXT, fake_input::text_data(L"new user clipboard"));
+            fake_input::close_clipboard();
+            return true;
+        });
+        check(!rejected.ok && fake_input::sends == 0 && fake_input::empties == 1 &&
+              fake_input::clipboard_text() == L"new user clipboard",
+              "WeChat keeps a user's newer clipboard copy made during the focus check");
+    }
+
+    const std::wstring fallback_text = L"测试开始，今天下午三点半开会。\U0001f642";
+    for (const unsigned allowed_focus_checks : {0u, 1u, 2u})
+    {
+        fake_input::reset();
+        fake_input::prepare_ole();
+        fake_input::focused_child = 100;
+        constexpr UINT file_contents = 0xc0bc;
+        fake_input::format_names[file_contents] = L"FileContents";
+        fake_input::clipboard[file_contents] = fake_input::binary_data({0x46, 0x00, 0x20, 0xff});
+        fake_input::ole_bad_data_format = file_contents;
+        const auto original = fake_input::clipboard_bytes(file_contents);
+        const auto original_sequence = fake_input::clipboard_sequence;
+        detail::ClipboardSnapshotWorker snapshots;
+        unsigned focus_checks = 0;
+        const auto fallback = paste_wechat_text(fallback_text, qt_window, snapshots, [&] {
+            return ++focus_checks <= allowed_focus_checks;
+        });
+        const bool complete = allowed_focus_checks == 2;
+        const std::size_t delivered = complete ? fallback_text.size() : allowed_focus_checks * 8;
+        std::vector<UINT> expected_batches(delivered, 2);
+        if (complete)
+        {
+            expected_batches.pop_back();
+            expected_batches.back() = 4;
+        }
+        bool correct_text = fake_input::sent_events.size() == delivered * 2;
+        for (std::size_t i = 0; correct_text && i < delivered; ++i)
+        {
+            const auto &down = fake_input::sent_events[i * 2].ki;
+            const auto &up = fake_input::sent_events[i * 2 + 1].ki;
+            correct_text = down.wScan == fallback_text[i] && up.wScan == fallback_text[i] &&
+                down.wVk == 0 && up.wVk == 0 && down.dwFlags == KEYEVENTF_UNICODE &&
+                up.dwFlags == (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+        }
+        check(focus_checks == (allowed_focus_checks == 0 ? 1u : 2u) && fallback.ok == complete &&
+              correct_text && fake_input::sent_batch_sizes == expected_batches &&
+              fake_input::clipboard_sequence == original_sequence && fake_input::empties == 0 &&
+              fake_input::ole_sets == 0 && fake_input::clipboard_bytes(file_contents) == original &&
+              fallback.detail.find("status=0x800401d3") != std::string::npos,
+              "WeChat fallback keeps one Unicode character per batch, preserves the file, and stops when focus changes");
+    }
+
+    fake_input::reset();
+    fake_input::focused_child = 100;
+    fake_input::partial_unicode_call = 2;
+    const auto partial = send_paced_unicode(fallback_text, qt_window, wechat_unicode_pacing, [] { return true; });
+    check(!partial.ok && fake_input::sent_batch_sizes == std::vector<UINT>{2, 2, 1} &&
+          fake_input::sent_events.back().ki.dwFlags == (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+          "WeChat Unicode partial delivery releases the current key and stops without retyping any character");
+
+    fake_input::reset();
+    fake_input::focused_child = 100;
+    std::atomic_bool stopping{false};
+    unsigned focus_checks = 0;
+    const auto stopped = send_paced_unicode(fallback_text, qt_window, wechat_unicode_pacing, [&] {
+        if (++focus_checks == 2) stopping.store(true);
+        return true;
+    }, &stopping);
+    check(!stopped.ok && stopped.send_input_calls == 8 && fake_input::sent_events.size() == 16 &&
+          stopped.detail == "paced Unicode delivery stopped with Voice",
+          "paced Unicode delivery stops after Voice shuts down during a focus check");
+
+    std::wstring long_dictation;
+    for (int i = 0; i < 5; ++i) long_dictation += L"请确认今天下午三点半的会议时间和地点，编号三七九一。";
+    long_dictation.resize(112);
+    long_dictation.replace(7, 1, L"\U0001f642");
+    Target chatgpt_editor = web_editor;
+    chatgpt_editor.process = "ChatGPT.exe";
+    const auto editable = std::make_shared<detail::InputObservationWorker::Job>();
+    editable->expected_focus = {1, 2};
+    editable->writable_focus = true;
+    editable->evidence.automation_control_type = UIA_EditControlTypeId;
+    editable->evidence.focus_reason = "writable_value";
+    constexpr auto chromium_class = "Chrome_WidgetWin_1";
+    check(needs_paced_chatgpt_input(long_dictation.size(), &chatgpt_editor, chromium_class, editable) &&
+          !needs_paced_chatgpt_input(99, &chatgpt_editor, chromium_class, editable) &&
+          !needs_paced_chatgpt_input(long_dictation.size(), &chatgpt_editor, "Edit", editable) &&
+          !needs_paced_chatgpt_input(long_dictation.size(), &chatgpt_editor, chromium_class, {}),
+          "only long dictation in a verified ChatGPT composer selects paced delivery");
+    editable->writable_focus = false;
+    check(!needs_paced_chatgpt_input(long_dictation.size(), &chatgpt_editor, chromium_class, editable),
+          "the ChatGPT process and window cannot authorize delivery without writable focus");
+    editable->writable_focus = true;
+    chatgpt_editor.process = "msedge.exe";
+    check(!needs_paced_chatgpt_input(long_dictation.size(), &chatgpt_editor, chromium_class, editable),
+          "an equally long draft in another Chromium process keeps its existing delivery route");
+
+    for (const bool same_editor : {true, false})
+    {
+        fake_input::reset();
+        fake_input::prepare_ole();
+        fake_input::focused_child = 100;
+        fake_input::control_class = L"Chrome_WidgetWin_1";
+        const auto original_sequence = fake_input::clipboard_sequence;
+        unsigned checks = 0;
+        bool checked_before_each_batch = true;
+        const auto paced = send_paced_unicode(long_dictation, qt_window, chatgpt_unicode_pacing, [&] {
+            checked_before_each_batch &= fake_input::sent_batch_sizes.size() == checks;
+            // Chromium may move keyboard focus between editors in one native window.
+            return ++checks == 1 || same_editor;
+        });
+        const auto expected_text = same_editor ? long_dictation : long_dictation.substr(0, 9);
+        std::vector<UINT> expected_batches(same_editor ? 14 : 1, 16);
+        expected_batches.front() = 18; // Eight characters, including one surrogate pair.
+        bool exact_utf16 = fake_input::sent_events.size() == expected_text.size() * 2;
+        for (std::size_t i = 0; exact_utf16 && i < expected_text.size(); ++i)
+        {
+            const auto &down = fake_input::sent_events[i * 2].ki;
+            const auto &up = fake_input::sent_events[i * 2 + 1].ki;
+            exact_utf16 = down.wScan == expected_text[i] && up.wScan == expected_text[i] &&
+                down.dwFlags == KEYEVENTF_UNICODE && up.dwFlags == (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+        }
+        check(paced.ok == same_editor && exact_utf16 && checked_before_each_batch && checks == (same_editor ? 14u : 2u) &&
+              fake_input::sent_batch_sizes == expected_batches &&
+              fake_input::clipboard_sequence == original_sequence && fake_input::empties == 0 &&
+              fake_input::ole_gets == 0 && !paced.clipboard_attempted,
+              "bounded long-dictation batches check focus before each send and preserve exact UTF-16 without replay");
+    }
+
+    for (const auto *process : {L"WindowsTerminal.exe", L"msedge.exe", L"notepad++.exe"})
+    {
+        fake_input::reset();
+        fake_input::prepare_ole();
+        fake_input::process_image = process;
+        fake_input::ole_get_failure = true;
+        const auto route = input.insert(question, target, "sendinput");
+        check(route.ok && fake_input::sends == 1 && fake_input::sent_events.size() == question_wide.size() * 2 &&
+              !route.clipboard_attempted && fake_input::ole_gets == 0 && fake_input::empties == 0,
+              "Terminal, browser and Scintilla keep their Unicode route even when the clipboard cannot be saved");
+    }
+
     fake_input::reset();
     fake_input::prepare_ole();
     const auto no_owner = insert_text(question);
@@ -1057,7 +1409,9 @@ int main()
           fake_input::clipboard_text() == question_wide,
           "unconfirmed paste keeps rendered Unicode available and never pastes old clipboard text");
     check(timeout.total_ms >= timeout.clipboard_ms && timeout.clipboard_ms >= 0.0 &&
-          timeout.send_input_attempted && timeout.send_input_calls == 1 && !timeout.uia_timed_out,
+          timeout.delivery == InputDelivery::Unknown && timeout.delivery_ms >= timeout.send_input_ms &&
+          timeout.total_ms >= timeout.delivery_ms && timeout.send_input_attempted &&
+          timeout.send_input_calls == 1 && !timeout.uia_timed_out,
           "unconfirmed clipboard outcome retains elapsed measurements independently of UIA timeout state");
 
     fake_input::reset();
@@ -1066,6 +1420,25 @@ int main()
     const auto anonymous_reader = input.insert(question, target, "sendinput");
     check(!anonymous_reader.ok && fake_input::sends == 1 && fake_input::clipboard_text() == question_wide,
           "a clipboard reader without an HWND cannot be mistaken for a confirmed WeChat paste");
+
+    const WindowIdentity paste_target{reinterpret_cast<HWND>(100), 42};
+    for (const auto mode : {fake_input::PasteMode::UnknownReader, fake_input::PasteMode::UnknownReaderKeepsLock,
+                            fake_input::PasteMode::Timeout})
+    {
+        fake_input::reset();
+        fake_input::paste_mode = mode;
+        const auto started = fake_input::tick.load();
+        const auto short_wait = paste_text(question_wide, paste_target, nullptr, true);
+        check(short_wait.ok && short_wait.detail.find("target read unconfirmed") != std::string::npos &&
+              fake_input::tick.load() - started <= 180 && fake_input::sends == 1 &&
+              fake_input::clipboard_text() == question_wide,
+          "WeChat paste has a bounded read wait and retains unconfirmed text without retrying");
+    }
+    fake_input::reset();
+    fake_input::clipboard[CF_UNICODETEXT] = fake_input::text_data(L"saved");
+    const auto short_confirmed = paste_text(question_wide, paste_target, nullptr, true);
+    check(short_confirmed.ok && fake_input::sends == 1 && fake_input::consumed_text == question_wide &&
+          fake_input::clipboard_text() == L"saved", "WeChat still restores the clipboard after a confirmed read");
 
     fake_input::reset();
     fake_input::process_image = L"C:\\Tencent\\Weixin.exe";
@@ -1109,15 +1482,22 @@ int main()
           fake_input::sent_events[5].ki.dwFlags == KEYEVENTF_KEYUP &&
           fake_input::clipboard_text() == L"saved",
           "partial key delivery releases V and Control without retrying the text");
-    check(rejected_paste.send_input_calls == 2 && rejected_paste.send_input_ms >= 0.0,
+    check(rejected_paste.send_input_calls == 2 && rejected_paste.send_input_ms >= 0.0 && rejected_paste.delivery_ms == -1.0,
           "SendInput observation counts the existing release-only cleanup separately");
 
     fake_input::reset();
     fake_input::process_image = L"C:\\Tencent\\Weixin.exe";
+    fake_input::focused_child = 100;
     fake_input::clipboard[CF_UNICODETEXT] = fake_input::text_data(L"saved");
     fake_input::accepted_events = 2;
-    const auto uncertain_paste = input.insert(question, target, "sendinput");
-    check(!uncertain_paste.ok && fake_input::sends == 2 && fake_input::consumed_text == question_wide &&
+    detail::ClipboardSnapshotWorker snapshots;
+    unsigned paste_focus_checks = 0;
+    const auto uncertain_paste = paste_wechat_text(question_wide, qt_window, snapshots, [&] {
+        ++paste_focus_checks;
+        return true;
+    });
+    check(!uncertain_paste.ok && uncertain_paste.delivery_ms == -1.0 && paste_focus_checks == 1 && fake_input::sends == 2 &&
+          fake_input::consumed_text == question_wide &&
           fake_input::clipboard_text() == L"saved",
           "possibly submitted partial paste is observed once and never replaced with Unicode retries");
 

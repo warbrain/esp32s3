@@ -8,7 +8,7 @@ endif()
 set(_audio_source "${CMAKE_CURRENT_SOURCE_DIR}/source")
 set(_audio_extension "${CMAKE_CURRENT_SOURCE_DIR}/hmi-extension")
 set(AUDIOCPP_MODEL_SET custom CACHE STRING "native SDK model set")
-set(AUDIOCPP_MODELS "qwen3_asr;qwen3_tts" CACHE STRING "native SDK models in the SDK")
+set(AUDIOCPP_MODELS "qwen3_asr;qwen3_tts;voxcpm2" CACHE STRING "native SDK models in the SDK")
 set(AUDIOCPP_BUILD_C_API ON)
 set(AUDIOCPP_DEPLOYMENT_BUILD ON)
 if(APPLE)
@@ -31,9 +31,17 @@ add_custom_target(hmi_native_sdk ALL DEPENDS audiocpp)
 if(APPLE)
   install(TARGETS audiocpp LIBRARY DESTINATION lib)
   install(FILES "${_audio_source}/include/audiocpp.h" "${_audio_extension}/audiocpp_hmi.h"
+    "${_audio_extension}/audiocpp_chat.h"
     DESTINATION include)
+  install(FILES "${_audio_source}/model_specs/qwen3_asr.json"
+    "${_audio_source}/model_specs/qwen3_tts.json"
+    "${_audio_source}/model_specs/voxcpm2.json"
+    "${_audio_source}/model_specs/qwen3_forced_aligner.json"
+    DESTINATION share/hmi-audio-sdk/model_specs)
   install(FILES "${_audio_source}/UPSTREAM_REVISION" "${_audio_source}/LICENSE"
     DESTINATION share/hmi-audio-sdk)
+  install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../models/frontend/silero_vad_16k.safetensors"
+    DESTINATION assets/framework/models/silero_vad OPTIONAL)
   file(READ "${_audio_source}/license-manifest.json" _license_manifest)
   string(JSON _license_count LENGTH "${_license_manifest}")
   math(EXPR _last_license "${_license_count} - 1")

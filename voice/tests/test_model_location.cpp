@@ -37,10 +37,15 @@ HMI_TEST(model_paths_honor_project_local_override)
     std::free(previous);
     _wputenv_s(L"HMI_MODEL_DIR", L"C:/test project/models");
     const auto asr = hmi::engine::AsrConfig{}.model_path;
-    const auto tts = hmi::engine::TtsConfig{}.model_path;
+    const hmi::engine::TtsConfig tts;
+    const auto qwen = hmi::engine::default_model_path("tts.gguf");
+    const auto voxcpm2 = hmi::engine::default_model_path("VoxCPM2-GGUF/voxcpm2-q8_0.gguf");
     _wputenv_s(L"HMI_MODEL_DIR", saved.c_str());
     CHECK(asr == "C:/test project/models/asr.gguf");
-    CHECK(tts == "C:/test project/models/tts.gguf");
+    CHECK(tts.model_family == "qwen3_tts");
+    CHECK(tts.model_path.empty());
+    CHECK(qwen == "C:/test project/models/tts.gguf");
+    CHECK(voxcpm2 == "C:/test project/models/VoxCPM2-GGUF/voxcpm2-q8_0.gguf");
 }
 
 HMI_TEST(model_paths_prefer_application_weights)

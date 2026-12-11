@@ -6,23 +6,32 @@ file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test_*.cpp
 add_executable(hmi_tests ${TEST_SOURCES})
 target_include_directories(hmi_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(hmi_tests PRIVATE ${HMI_AUDIOCPP_HEADER_DIR})
+target_include_directories(hmi_tests SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/3rd_party/httplib)
 target_compile_definitions(hmi_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(hmi_tests PRIVATE hmi_voice)
+target_link_libraries(hmi_tests PRIVATE hmi_voice opus)
 if(MSVC)
   target_compile_options(hmi_tests PRIVATE /W4 /permissive- /utf-8)
 endif()
 
 add_test(NAME hmi_tests COMMAND hmi_tests)
 
-# Exercise real shortcut state transitions with isolated WinAPI substitutes.
-add_executable(hotkey_fallback_tests hotkey_fallback.cpp)
-target_include_directories(hotkey_fallback_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_compile_definitions(hotkey_fallback_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(hotkey_fallback_tests PRIVATE user32)
+add_executable(inference_queue_tests inference_queue_tests.cpp)
+target_include_directories(inference_queue_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 if(MSVC)
-  target_compile_options(hotkey_fallback_tests PRIVATE /W4 /permissive- /utf-8)
+  target_compile_options(inference_queue_tests PRIVATE /W4 /permissive- /utf-8)
 endif()
-add_test(NAME hotkey_fallback_tests COMMAND hotkey_fallback_tests)
+add_test(NAME inference_queue_tests COMMAND inference_queue_tests)
+set_tests_properties(inference_queue_tests PROPERTIES TIMEOUT 20)
+
+# A loopback fixture exercises the managed model process without real weights.
+add_executable(managed_llama_fixture managed_llama_fixture.cpp)
+target_include_directories(managed_llama_fixture SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/3rd_party/httplib")
+target_compile_definitions(managed_llama_fixture PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(managed_llama_fixture PRIVATE shell32 ws2_32)
+add_dependencies(hmi_tests managed_llama_fixture)
+if(MSVC)
+  target_compile_options(managed_llama_fixture PRIVATE /W4 /permissive- /utf-8)
+endif()
 
 # Real loader regression: an old dependency beside the executable must not win.
 set(SDK_LOADER_ROOT "${CMAKE_BINARY_DIR}/sdk-loader/$<CONFIG>")

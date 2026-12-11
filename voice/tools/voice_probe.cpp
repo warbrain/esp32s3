@@ -51,7 +51,11 @@ struct Options
     double minimum_audio_seconds = -1.0;
     std::string asr_text = "打开计算器";
     std::string expect_text = "计算器";
+    std::filesystem::path asr_lora;
     std::wstring tts_perf_mode;
+    std::string tts_family = "qwen3_tts";
+    std::string tts_reference_wav;
+    std::string tts_style;
     std::string tts_text = "你好，这是分段语音合成测试。第一段生成后就可以开始播放，后面的内容会继续生成，不必等待整段文字全部合成。我们现在检查首段等待时间、后续分段速度和缓冲上限。";
     std::filesystem::path pcm;
     std::filesystem::path save_pcm;
@@ -106,9 +110,18 @@ Options options(int argc, wchar_t **argv)
                 throw std::runtime_error("probe resampler must be linear or sinc");
             out.resampler = value == L"sinc" ? hmi::probe::Resampler::Sinc : hmi::probe::Resampler::Linear;
         }
+        else if (key == L"--tts-family")
+        {
+            if (value != L"qwen3_tts" && value != L"voxcpm2")
+                throw std::runtime_error("TTS family must be qwen3_tts or voxcpm2");
+            out.tts_family = value == L"voxcpm2" ? "voxcpm2" : "qwen3_tts";
+        }
+        else if (key == L"--tts-reference-wav") out.tts_reference_wav = option_text(value);
+        else if (key == L"--tts-style") out.tts_style = option_text(value);
         else if (key == L"--tts-text") out.tts_text = option_text(value);
         else if (key == L"--asr-text") out.asr_text = option_text(value);
         else if (key == L"--expect-text") out.expect_text = option_text(value);
+        else if (key == L"--asr-lora") out.asr_lora = value;
         else if (key == L"--tts-cache")
         {
             if (value != L"0" && value != L"1") throw std::runtime_error("TTS cache must be 0 or 1");
@@ -197,9 +210,13 @@ void usage()
         "  --readback-probe (requires --stream --realtime --pcm; cold first-segment PCM, never played)\n"
         "  --prepare-tts (implies --readback-probe; prepare the model after the first real preview)\n"
         "  --pcm FILE [--pcm-rate 16000|24000] | --asr-text TEXT --expect-text TEXT\n"
+        "  --asr-lora PATH\n"
         "  --resampler linear|sinc (default: linear; sinc adds an anti-alias low-pass filter)\n"
         "  --minimum-audio-seconds 0..29.9 --save-pcm FILE\n"
         "  --tts-segments | --tts-fast-sink | --tts-muted-playback\n"
+        "  --tts-family qwen3_tts|voxcpm2 (default: qwen3_tts)\n"
+        "  --tts-reference-wav FILE\n"
+        "  --tts-style TEXT\n"
         "  --tts-text TEXT --tts-perf-mode off|flash_attention|cuda_perf --save-tts-pcm FILE\n"
         "  --tts-cold --tts-cache 0|1 --tts-idle-check 1..30\n"
         "PCM files are raw little-endian float32 mono, within the project directory; default rate is 16 kHz.\n"
@@ -401,6 +418,9 @@ int tts_segment_probe(hmi::engine::Client &client, const Options &selected)
     hmi::engine::TtsConfig config;
     config.backend = selected.backend;
     config.threads = selected.threads;
+    config.model_family = selected.tts_family;
+    config.reference_wav = selected.tts_reference_wav;
+    config.instruction = selected.tts_style;
     std::string error;
     if (!tts.open(client, config, &error)) throw std::runtime_error(error);
     hmi::audio::AudioBuffer audio;
@@ -511,7 +531,8 @@ int tts_segment_probe(hmi::engine::Client &client, const Options &selected)
             "sampling=%s last_sdk_max_tokens=%d generation_retries=%zu limit_hits=%zu last_finish_reason=%s\n",
             iteration, session_state.model_ready ? 1 : 0, session_state.model_load_ms,
             session_state.cache_hits, session_state.cache_bytes,
-            session_state.sampling_enabled ? "enabled" : "greedy", session_state.max_tokens,
+            session_state.model_family != "qwen3_tts" ? "model_default" :
+                session_state.sampling_enabled ? "enabled" : "greedy", session_state.max_tokens,
             session_state.generation_retries, session_state.limit_hits, session_state.last_finish_reason.c_str());
         std::fflush(stdout);
         if (!complete)
@@ -590,10 +611,10 @@ int run(const Options &selected)
     if (perf_count >= 32) throw std::runtime_error("TTS perf mode environment value is too long");
     const std::string requested_perf = perf_count ? option_text(std::wstring(perf_mode, perf_count)) : "default";
     std::printf("PROBE settings requested_backend=%s threads=%d iterations=%d requested_tts_perf_mode=%s "
-        "prepare_tts=%d readback_probe=%d\n",
+        "prepare_tts=%d readback_probe=%d tts_family=%s\n",
         selected.backend.c_str(), selected.threads,
         selected.tts_segments && !selected.iterations_set ? 2 : selected.iterations, requested_perf.c_str(),
-        selected.prepare_tts ? 1 : 0, selected.readback_probe ? 1 : 0);
+        selected.prepare_tts ? 1 : 0, selected.readback_probe ? 1 : 0, selected.tts_family.c_str());
     hmi::engine::Client client;
     std::string error;
     std::printf("PROBE starting engine\n"); std::fflush(stdout);
@@ -621,6 +642,9 @@ int run(const Options &selected)
         hmi::engine::TtsConfig config;
         config.backend = selected.backend;
         config.threads = selected.threads;
+        config.model_family = selected.tts_family;
+        config.reference_wav = selected.tts_reference_wav;
+        config.instruction = selected.tts_style;
         const auto start = Clock::now();
         std::printf("PROBE loading TTS and synthesizing\n"); std::fflush(stdout);
         if (!tts.open(client, config, &error) || !tts.synthesize(selected.asr_text, generated, &error))
@@ -697,6 +721,7 @@ int run(const Options &selected)
     hmi::engine::AsrConfig asr_config;
     asr_config.backend = selected.backend;
     asr_config.threads = selected.threads;
+    asr_config.lora_path = selected.asr_lora;
     asr_config.preview_interval_seconds = selected.stream ? selected.preview_interval_seconds : 30.0;
     if (!asr.open(client, asr_config, &error))
     {
@@ -721,6 +746,9 @@ int run(const Options &selected)
             hmi::engine::TtsConfig tts_config;
             tts_config.backend = selected.backend;
             tts_config.threads = selected.threads;
+            tts_config.model_family = selected.tts_family;
+            tts_config.reference_wav = selected.tts_reference_wav;
+            tts_config.instruction = selected.tts_style;
             if (!prepared_tts.open(client, tts_config, &error)) throw std::runtime_error(error);
             std::printf("PROBE readback_service iteration=%d model_ready=%d prepare_early=%d mode=cold\n",
                 iteration, prepared_tts.statistics().model_ready ? 1 : 0, selected.prepare_tts ? 1 : 0);

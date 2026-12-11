@@ -21,10 +21,6 @@ public:
     static GTCRNModel load_from_safetensors(
         const std::filesystem::path & checkpoint_path,
         const core::BackendConfig & backend_config);
-    // HMI FUNCTIONAL: H-GTCRN has six input features and causal decoder GT blocks.
-    static GTCRNModel load_hgtcrn_from_safetensors(
-        const std::filesystem::path & checkpoint_path,
-        const core::BackendConfig & backend_config);
 
     GTCRNModel();
     ~GTCRNModel();
@@ -37,8 +33,6 @@ public:
     std::unique_ptr<class GTCRNStreamingSession> create_streaming_session() const;
 
 private:
-    static GTCRNModel load_impl(const std::filesystem::path & checkpoint_path,
-                               const core::BackendConfig & backend_config, bool hgtcrn);
     explicit GTCRNModel(std::shared_ptr<const GTCRNModelState> state);
 
     std::shared_ptr<const GTCRNModelState> state_;
@@ -55,9 +49,6 @@ public:
 
     void reset();
     void process_stft_frame(const float * spec_frame_257x2, float * out_spec_frame_257x2);
-    // HMI FUNCTIONAL: H-GTCRN receives features computed from two microphones.
-    void process_hgtcrn_frame(const float * features_6x257,
-                             const float * reference_spec_257x2, float * out_spec_frame_257x2);
 
 private:
     struct State;

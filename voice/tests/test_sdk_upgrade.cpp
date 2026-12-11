@@ -45,6 +45,7 @@ struct FakeSdk
     bool null_success = false;
     bool parameters_valid = true;
     const audiocpp_options *cuda_tts_options = nullptr;
+    const audiocpp_options *session_options = nullptr;
 };
 
 FakeSdk fake;
@@ -56,7 +57,7 @@ audiocpp_status create_session(const audiocpp_model *model, const char *task, co
     fake.parameters_valid = fake.parameters_valid && model != nullptr && task != nullptr &&
         mode != nullptr && backend != nullptr && backend->threads == 7 && backend->device == 0 &&
         options == (std::string(task) == "tts" && std::string(backend->backend) == "cuda" ?
-            fake.cuda_tts_options : nullptr) && *out == nullptr &&
+            fake.cuda_tts_options : fake.session_options) && *out == nullptr &&
         (!fake.return_failed_handles || fake.freed.size() == fake.attempted.size());
     const std::string candidate = backend->backend;
     fake.attempted.push_back(candidate);
@@ -168,6 +169,21 @@ HMI_TEST(sdk_cuda_tts_options_do_not_leak_to_asr_or_backend_fallback)
     fake.success_backend = "cuda";
     CHECK(hmi::engine::detail::create_sdk_session(api, model, "asr", "streaming", "cuda", 7,
         &session, &error, nullptr, options));
+    CHECK(fake.parameters_valid);
+}
+
+HMI_TEST(sdk_asr_session_options_follow_each_backend_attempt)
+{
+    fake = {};
+    fake.success_backend = "cpu";
+    fake.session_options = reinterpret_cast<const audiocpp_options *>(0x5678);
+    audiocpp_session *session = nullptr;
+    std::string error;
+    const hmi::engine::detail::SessionApi api{create_session, free_session, last_error};
+    auto *model = reinterpret_cast<audiocpp_model *>(0x1000);
+    CHECK(hmi::engine::detail::create_sdk_session(api, model, "asr", "streaming", "auto", 7,
+        &session, &error, nullptr, nullptr, fake.session_options));
+    CHECK((fake.attempted == std::vector<std::string>{"cuda", "vulkan", "cpu"}));
     CHECK(fake.parameters_valid);
 }
 

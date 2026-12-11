@@ -6,14 +6,16 @@ function(hmi_enable_audio_extensions source_root extension_dir)
   get_target_property(_facade_sources audiocpp SOURCES)
   list(FILTER _facade_sources EXCLUDE REGEX "(^|/)src/capi/audiocpp[.]cpp$")
   set_property(TARGET audiocpp PROPERTY SOURCES ${_facade_sources}
-    "${extension_dir}/hmi_audiocpp.cpp" "${extension_dir}/audio_frontend.cpp")
+    "${extension_dir}/hmi_audiocpp.cpp" "${extension_dir}/audio_frontend.cpp"
+    "${extension_dir}/qwen35_chat.cpp")
   target_include_directories(audiocpp PRIVATE "${source_root}/src/capi" "${extension_dir}")
 
   # HMI LOG / TELEMETRY. Keep this sink outside the upstream source tree.
   get_target_property(_engine_sources engine_core SOURCES)
   list(FILTER _engine_sources EXCLUDE REGEX "(^|/)src/framework/debug/trace[.]cpp$")
   set_property(TARGET engine_core PROPERTY SOURCES ${_engine_sources}
-    "${extension_dir}/native_telemetry.cpp")
+    "${extension_dir}/native_telemetry.cpp"
+    "${source_root}/src/framework/modules/transformers/qwen35_gguf_weights.cpp")
   target_include_directories(engine_core PRIVATE "${extension_dir}")
 
   if(TARGET ggml-cuda)

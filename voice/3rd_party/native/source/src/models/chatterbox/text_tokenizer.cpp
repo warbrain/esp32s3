@@ -3,6 +3,7 @@
 #include "engine/framework/io/json.h"
 #include "engine/framework/text/unicode_normalization.h"
 #include "unicode.h"
+#include "engine/framework/io/text.h"
 
 #include <algorithm>
 #include <cctype>
@@ -184,17 +185,18 @@ std::string replace_spaces_with_marker(const std::string & text) {
     return out;
 }
 
-std::string lower_ascii(std::string text) {
-    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char ch) {
-        return static_cast<char>(std::tolower(ch));
-    });
-    return text;
-}
-
 std::string lower_and_normalize_nfkd(const std::string & text) {
-    auto codepoints = unicode_cpts_from_utf8(text);
-    for (uint32_t & codepoint : codepoints) {
-        codepoint = unicode_tolower(codepoint);
+    std::vector<uint32_t> codepoints;
+    for (const uint32_t codepoint : unicode_cpts_from_utf8(text)) {
+        // The reference lowercases with Python's str.lower(), which maps U+0130 (the
+        // Turkish capital dotted I) to two codepoints: i and a combining dot above.
+        // unicode_tolower() maps one codepoint to one, so it gives a plain i.
+        if (codepoint == 0x130) {
+            codepoints.push_back(0x69);
+            codepoints.push_back(0x307);
+            continue;
+        }
+        codepoints.push_back(unicode_tolower(codepoint));
     }
     codepoints = engine::text::normalize_nfkd_codepoints(codepoints);
     std::string out;
@@ -404,7 +406,7 @@ std::vector<std::string> supported_chatterbox_language_codes() {
 }
 
 std::string normalize_chatterbox_language_code(const std::string & language) {
-    std::string normalized = lower_ascii(trim_spaces(language.empty() ? "en" : language));
+    std::string normalized = engine::io::lowercase_ascii(trim_spaces(language.empty() ? "en" : language));
     const auto dash = normalized.find('-');
     if (dash != std::string::npos) {
         normalized = normalized.substr(0, dash);

@@ -9,7 +9,7 @@
 
 namespace engine::capi {
 
-// Keeps DSP and model implementations behind the SDK's opaque C handle.
+// Keeps Silero and its stream state behind the SDK's opaque C handle.
 class AudioFrontend {
 public:
     explicit AudioFrontend(const audiocpp_audio_frontend_config & config);
@@ -19,7 +19,7 @@ public:
 
     void reset(std::uint64_t request_id);
     std::vector<float> push(const float * samples, std::size_t frames);
-    std::vector<float> finish();
+    void finish();
     audiocpp_audio_frontend_statistics statistics() const noexcept;
 
 private:

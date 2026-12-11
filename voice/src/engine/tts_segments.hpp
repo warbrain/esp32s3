@@ -1,5 +1,7 @@
 #pragma once
 
+#include "util/utf8.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -11,40 +13,8 @@ namespace hmi::engine::detail
 {
 namespace tts_segmentation
 {
-struct Codepoint
-{
-    std::size_t begin = 0;
-    std::size_t end = 0;
-    std::uint32_t value = 0;
-};
-
-inline bool decode(std::string_view text, std::vector<Codepoint> &out)
-{
-    for (std::size_t cursor = 0; cursor < text.size();)
-    {
-        const auto begin = cursor;
-        const auto lead = static_cast<unsigned char>(text[cursor++]);
-        std::uint32_t value = lead;
-        std::size_t continuation = 0;
-        if (lead < 0x80U) {}
-        else if (lead >= 0xc2U && lead <= 0xdfU) { value &= 0x1fU; continuation = 1; }
-        else if (lead >= 0xe0U && lead <= 0xefU) { value &= 0x0fU; continuation = 2; }
-        else if (lead >= 0xf0U && lead <= 0xf4U) { value &= 0x07U; continuation = 3; }
-        else return false;
-        if (continuation > text.size() - cursor) return false;
-        for (std::size_t index = 0; index < continuation; ++index)
-        {
-            const auto next = static_cast<unsigned char>(text[cursor++]);
-            if ((next & 0xc0U) != 0x80U) return false;
-            value = (value << 6) | (next & 0x3fU);
-        }
-        if ((continuation == 1 && value < 0x80U) || (continuation == 2 && value < 0x800U) ||
-            (continuation == 3 && value < 0x10000U) || value > 0x10ffffU ||
-            (value >= 0xd800U && value <= 0xdfffU) || value == 0) return false;
-        out.push_back({begin, cursor, value});
-    }
-    return true;
-}
+using util::utf8::Codepoint;
+using util::utf8::decode;
 
 inline bool whitespace(std::uint32_t value)
 {
@@ -150,14 +120,18 @@ inline bool soft_boundary(std::uint32_t value)
 }
 }
 
+enum class TtsSegmentation { Responsive, Sentence };
+
 // Preserve every input byte while bounding normal speech segments in codepoints.
 // Leading/trailing punctuation stays with speech rather than becoming a request.
-inline std::vector<std::string> split_tts_text(std::string_view text)
+inline std::vector<std::string> split_tts_text(std::string_view text,
+                                               TtsSegmentation mode = TtsSegmentation::Responsive)
 {
     using namespace tts_segmentation;
     std::vector<Codepoint> points;
     if (!decode(text, points)) return {};
     const auto tokens = protected_tokens(points);
+    const bool sentence = mode == TtsSegmentation::Sentence;
     std::vector<std::string> segments;
     std::size_t previous_spoken = 0;
     for (std::size_t start = 0; start < points.size();)
@@ -172,9 +146,9 @@ inline std::vector<std::string> split_tts_text(std::string_view text)
         const bool first = segments.empty();
         // Ramp up after a short opening so its brief playback can cover the
         // next synthesis instead of jumping directly to a full-size segment.
-        const std::size_t maximum = first ? 12 :
+        const std::size_t maximum = sentence ? 64 : first ? 12 :
             std::clamp(previous_spoken * 2, std::size_t{8}, std::size_t{64});
-        const std::size_t minimum_soft = segments.empty() ? 8 : 24;
+        const std::size_t minimum_soft = first && !sentence ? 8 : 24;
         const auto limit = std::min(points.size(), std::max(start + maximum, content + 1));
         auto end = limit;
         std::size_t soft = 0;
@@ -187,7 +161,7 @@ inline std::vector<std::string> split_tts_text(std::string_view text)
             // can strand a word fragment at the start of the next SDK request.
             // Spaces keep their existing length-boundary fallback so a short
             // English word alone does not create an eager first utterance.
-            if (index + 1 - content >= (first ? 3U : 6U) && soft_boundary(points[index].value) &&
+            if (!sentence && index + 1 - content >= (first ? 3U : 6U) && soft_boundary(points[index].value) &&
                 !whitespace(points[index].value) && !inside_number)
             {
                 std::size_t remaining = 0;

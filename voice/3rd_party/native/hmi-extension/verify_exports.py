@@ -13,9 +13,10 @@ from export_surface import declared_symbols, exported_symbols
 
 expected = declared_symbols(upstream / "include" / "audiocpp.h")
 extensions = declared_symbols(extension / "audiocpp_hmi.h")
-if not expected or not extensions:
-    sys.exit("Could not read both SDK declaration sets")
-expected |= extensions
+chat_extensions = declared_symbols(extension / "audiocpp_chat.h")
+if not expected or not extensions or not chat_extensions:
+    sys.exit("Could not read all SDK declaration sets")
+expected |= extensions | chat_extensions
 actual = exported_symbols(kind, str(library), symbol_tool)
 if actual is None:
     sys.exit("Could not inspect SDK exports")

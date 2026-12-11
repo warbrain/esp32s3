@@ -1,7 +1,7 @@
 [
   {
-    "path": "licenses/H-GTCRN-LICENSE",
-    "sha256": "4c0ee3b2f8357c5dd049eed10cedb97578ac51d99982f5ffd2ae0800f0325f72"
+    "path": "licenses/Silero-VAD-LICENSE",
+    "sha256": "9cb98d261a9f2dfd347ee43b314343c68fe063ecc7f31514e24b248b1be727c6"
   },
   {
     "path": "LICENSE",
@@ -42,5 +42,17 @@
   {
     "path": "external/sentencepiece/third_party/protobuf-lite/LICENSE",
     "sha256": "f4df8b2457697851385d9ebb93267832c1dfa24e0e61881952f6b0c452663dc9"
+  },
+  {
+    "path": "external/utf8proc/LICENSE.md",
+    "sha256": "767edbcafb23016d7f203aaf2cbdef5690ad58bcede52ee241427dcb816cd644"
+  },
+  {
+    "path": "licenses/qwen3-aligner-nagisa-LICENSE",
+    "sha256": "fa2fb3121bd2250c66169e769cdf32836394c5f60306b814462c06881a06f0cd"
+  },
+  {
+    "path": "licenses/qwen3-aligner-qwen-ASR-LICENSE",
+    "sha256": "a44a6081c73ad75f0255bb2bb5cab74ef1829565a895a24e53a4f11290ab7655"
   }
 ]

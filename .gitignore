@@ -15,7 +15,6 @@ sdkconfig.old
 # Models and assets. Anchored on purpose: 3rd_party/native/source also has
 # directories called "models", and those are source code.
 /models/
-/hmi/models/
 /voice/models/
 *.gguf
 *.onnx
@@ -25,21 +24,44 @@ sdkconfig.old
 !/voice/3rd_party/native/source/webui/native/demo_voices/*.wav
 
 # Local runtime output
-/hmi/logs/
-/hmi/config/app.yaml
 /voice/logs/
+/voice/history/
 /voice/config/app.yaml
+/firmware/voice/esp32/voice_quic.local.cmake
+/firmware/voice/esp32/voice_quic_ca.local.pem
 
-# Docs are not tracked in this repository, but upstream files are: several
-# third-party CMakeLists require their README at configure time (CPack
-# resources), e.g. 3rd_party/native/source/external/sentencepiece.
+# Signing keys and certificates stay machine-local. Never commit them.
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.der
+
+# Local experiment scaffolding, fixtures and traces.
+/tools/*.py
+/tools/*.sh
+!/tools/build-firmware-wsl.sh
+/voice/tmp-fixtures/
+/firmware/voice/esp32/trace/
+*.log
+
+# Assistant and agent configuration.
+/.agents/
+/.codex/
+
+# Build guides and upstream SDK documentation.
 *.md
+!/voice/README.md
 !voice/3rd_party/**/*.md
+!/firmware/voice/**/*.md
 /docs/
 
 # IDE / OS
 .vs/
 .vscode/
+*.code-workspace
 __pycache__/
 *.pyc
 Thumbs.db

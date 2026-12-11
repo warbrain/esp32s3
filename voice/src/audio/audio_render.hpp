@@ -1,8 +1,6 @@
 #pragma once
 
-#include <functional>
 #include <cstdint>
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -41,23 +39,5 @@ struct PlaybackStatistics
     std::uint64_t clock_end_position = 0;
     bool drained = false;
     std::string finish_reason;
-};
-
-class AudioRenderer
-{
-public:
-    AudioRenderer();
-    ~AudioRenderer();
-    AudioRenderer(const AudioRenderer &) = delete;
-    AudioRenderer &operator=(const AudioRenderer &) = delete;
-
-    // Blocking; call only from a playback worker. stop() may run on any thread.
-    bool play(const AudioBuffer &audio, std::string *error,
-              const std::function<bool()> &cancelled = {});
-    void stop() noexcept;
-
-private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
 };
 }

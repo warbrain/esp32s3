@@ -7,13 +7,14 @@
 #include <wrl/client.h>
 
 #include <algorithm>
-#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <exception>
-#include <chrono>
 #include <deque>
+#include <exception>
+#include <memory>
+#include <utility>
 
 namespace hmi::audio
 {
@@ -391,31 +392,4 @@ bool play_stream(const ReadAudio &read, std::string *error, const std::function<
 }
 }
 
-struct AudioRenderer::Impl
-{
-    std::atomic<std::uint64_t> generation{0};
-};
-
-AudioRenderer::AudioRenderer() : impl_(std::make_unique<Impl>()) {}
-AudioRenderer::~AudioRenderer() { stop(); }
-
-void AudioRenderer::stop() noexcept
-{
-    impl_->generation.fetch_add(1, std::memory_order_relaxed);
-}
-
-bool AudioRenderer::play(const AudioBuffer &audio, std::string *error,
-                         const std::function<bool()> &cancelled)
-{
-    const auto generation = impl_->generation.load(std::memory_order_relaxed);
-    bool supplied = false;
-    return detail::play_stream([&audio, &supplied](AudioBuffer &chunk, std::string *) {
-        if (supplied) return detail::StreamRead::Finished;
-        chunk = audio;
-        supplied = true;
-        return detail::StreamRead::Ready;
-    }, error, [this, generation, &cancelled] {
-        return impl_->generation.load(std::memory_order_relaxed) != generation || (cancelled && cancelled());
-    });
-}
 }

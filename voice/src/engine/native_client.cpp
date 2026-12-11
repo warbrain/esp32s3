@@ -23,7 +23,7 @@ namespace
 // built from different engine revisions and must not be mixed.
 constexpr std::uint32_t kExpectedAbi = (AUDIOCPP_ABI_VERSION_MAJOR << 16) |
     (AUDIOCPP_ABI_VERSION_MINOR << 8) | AUDIOCPP_ABI_VERSION_PATCH;
-constexpr const char *kDefaultFamilies = "qwen3_asr,qwen3_tts";
+constexpr const char *kDefaultFamilies = "qwen3_asr,qwen3_tts,voxcpm2";
 
 class InitializationTimer
 {

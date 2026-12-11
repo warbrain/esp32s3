@@ -2,27 +2,106 @@ schema: 1
 voice:
   backend: auto
   threads: 4
+  history:
+    # Save completed results locally in history/voice.jsonl beside voice.exe.
+    enabled: true
   # In ESP32-S3 mode, the board's readback switch controls TTS.
   tts_enabled: false
   tts_prewarm: false
-  preview_interval_seconds: 1.0
+  # Measure PC playback cancellation on a copy of board audio, without replacing the ASR input.
+  echo_shadow: false
+  target_speaker:
+    # Opt in with --target-speaker or set manual for a session with overlapping speech.
+    # Requires TF-GridNet in the native SDK and a profile from --enroll-whisper-speaker.
+    # Uses the Voice backend and thread limit. Recordings over 8 seconds use the original audio.
+    mode: off
+    # Path to the TF-GridNet GGUF, relative to voice.exe and inside the Voice project.
+    # Use an ASCII path for compatibility with the Windows GGUF loader.
+    # From voice/build/bin: ../../models/separator/tf-gridnet-official-f32.gguf
+    # From voice/build/bin/Release or voice/build/<test>/bin: ../../../models/separator/tf-gridnet-official-f32.gguf
+    separator_model: ""
+    # Set min_score and min_margin after separate whisper validation. Both are required.
+    # min_score is a cosine similarity in [-1, 1]; min_margin is the top-two difference in (0, 2].
+  assistant:
+    # local uses built-in GGML when local_weights is set and local_server is empty.
+    # Leave both empty to use the OpenAI-compatible service on 127.0.0.1:port.
+    provider: local
+    port: 11434
+    model: Qwen3.8-27B-UD-Q3_K_XL
+    # Optional executable path for a managed local model server.
+    local_server: ""
+    # Relative to the directory containing voice.exe.
+    # local_weights: ../../models/assistant/Qwen3.8-27B-UD-Q3_K_XL.gguf
+    # Used only with provider: deepseek. Set DEEPSEEK_API_KEY in the environment.
+    deepseek_model: deepseek-flash
+  preview_interval_seconds: 0.65
   refine: true
+  # Set up to 60 for continuous dictation. Each ASR window stays at or below 30 seconds.
   maximum_audio_seconds: 30
   vad_enabled: true
   vad_threshold: 0.35
-  # HF enhancement stays off until its model is tuned for the board microphone.
-  hgtcrn_enabled: false
-  # Empty paths use the matching files in project/models/frontend.
+  # File paths are relative to voice.exe. Leave empty to use the model in models/frontend.
+  # From voice/build/bin, the explicit path is ../../models/frontend/silero_vad_16k.safetensors.
   vad_model: ""
-  hgtcrn_model: ""
   # Empty model paths keep project-local models discovery and HMI_MODEL_DIR.
   asr_model: ""
+  # Optional Qwen3-ASR LoRA checkpoint or adapter directory within the Voice project.
+  # Relative paths start at the executable directory. Empty uses the base model.
+  asr_lora: ""
+  # Select qwen3_tts or voxcpm2. An empty path finds the selected family's default weights.
+  tts_model_family: qwen3_tts
   tts_model: ""
+  # Optional mono WAV with a consistent speaker for VoxCPM2 readout.
+  tts_voxcpm2_reference_wav: ""
+  tts_voxcpm2_style: ""
+  # Optional fixed digital gain for TTS sent to the watch, -12 to +12 dB. 0.0 means unity gain.
+  # Omit for Qwen3-TTS automatic gain or VoxCPM2's default gain (legacy tts_voxcpm2_gain_db, if set).
+  # tts_gain_db: 0.0
 audio:
-  # Set esp32_host to the board's current Wi-Fi IPv4 address.
-  source: esp32
-  esp32_host: 172.16.30.145
-  esp32_port: 5000
+  capture:
+    # Log the inter-mic arrival-time difference without changing the audio.
+    direction_diagnostics: false
+    # Optional directional mix for board-filtered stereo. Omit this section to disable it.
+    # Set both signed lags from separate target and interference recordings at a fixed watch position.
+    # Use a calibrated left weight only when one mic has a better target-to-noise ratio.
+    # Accepted lags: -3..3 samples at 16 kHz, at least 0.5 samples apart. Weight: 0.40..0.60.
+    # directional_mix:
+    #   target_lag_samples_16k: <measured>
+    #   interference_lag_samples_16k: <measured>
+    #   left_weight: <measured>
+  samples:
+    # Local WAV diagnostics for up to six recordings per run.
+    # capture saves decoder stereo and the mono signal before the final speech gate.
+    # recognition saves the audio used for final ASR. The regular log provides the request ID and result.
+    capture: false
+    recognition: false
+    # Relative paths start at the directory containing voice.exe. Each session gets a new subdirectory.
+    directory: audio-samples
+  # Set only after measuring both microphones. Delays are at the PC's 16 kHz rate.
+  # stereo_calibration:
+  #   left: {gain: 1.0, delay_samples: 0.0, inverted: false}
+  #   right: {gain: 1.0, delay_samples: 0.0, inverted: false}
+  # Choose quic for Wi-Fi or ble for the local Bluetooth relay. `voice BLE` overrides this setting.
+  transport: quic
+  ble_relay_port: 5000
+  # The watch resolves VOICE_QUIC_HOST to the computer. Use a certificate from CurrentUser\My.
+  quic:
+    bind: 0.0.0.0
+    # The PC publishes this stable name on Wi-Fi; the firmware resolves it to the current PC address.
+    mdns_host: voice
+    # Defaults to <mdns_host>.local. Override to match VOICE_QUIC_SERVER_NAME on the watch.
+    server_name: ""
+    port: 5443
+    # Uplink from compatible watches: opus or 48 kHz stereo pcm16.
+    uplink_format: opus
+    # Opus packet reordering on QUIC: adaptive (WebRTC NetEq delay estimation) or fixed.
+    opus_jitter: adaptive
+    # Mono Opus downlink. 48000 preserves native 48 kHz TTS with a compatible watch.
+    # Set 16000 for comparison. Older firmware and BLE use 16000 Hz playback.
+    playback_rate_hz: 48000
+    certificate_thumbprint: ""
+    # Keep this equal to VOICE_QUIC_DEVICE_KEY in voice_quic.local.cmake.
+    device_key: ""
   # Board speaker volume, 0..100 (persisted on the board).
   volume: 70
 logging:

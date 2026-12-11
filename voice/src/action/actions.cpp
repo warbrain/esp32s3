@@ -1,21 +1,17 @@
 #include "action/actions.hpp"
 
 #include <windows.h>
-#include <shellapi.h>
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
-#include <cstdint>
 #include <stdexcept>
-#include <thread>
 #include <vector>
 
 namespace hmi::action
 {
 namespace
 {
-std::string parameter(const intent::Action &action, std::string_view name)
+std::string parameter(const Action &action, std::string_view name)
 {
     const auto found = action.params.find(name);
     return found == action.params.end() ? std::string{} : found->second;
@@ -79,7 +75,7 @@ bool extended(WORD key)
 
 void send_chord(std::string_view text)
 {
-    const std::string chord = intent::normalize(text);
+    const std::string chord = normalize(text);
     if (chord.empty() || chord.size() > 128)
         throw std::invalid_argument("chord must contain 1..128 bytes");
     std::vector<WORD> keys;
@@ -88,7 +84,7 @@ void send_chord(std::string_view text)
     {
         const auto plus = chord.find('+', offset);
         const std::size_t end = plus == std::string::npos ? chord.size() : plus;
-        const std::string token = intent::normalize(std::string_view(chord).substr(offset, end - offset));
+        const std::string token = normalize(std::string_view(chord).substr(offset, end - offset));
         const WORD key = virtual_key(token);
         if (std::find(keys.begin(), keys.end(), key) != keys.end())
             throw std::invalid_argument("duplicate key in chord");
@@ -129,28 +125,50 @@ void send_chord(std::string_view text)
 }
 }
 
-Result execute(const intent::Action &action, const Context &context)
+std::string normalize(std::string_view text)
+{
+    std::string result;
+    result.reserve(text.size());
+    for (std::size_t index = 0; index < text.size();)
+    {
+        const auto first = static_cast<unsigned char>(text[index]);
+        if (index + 2 < text.size() && (first == 0xef || first == 0xe3))
+        {
+            const auto second = static_cast<unsigned char>(text[index + 1]);
+            const auto third = static_cast<unsigned char>(text[index + 2]);
+            if ((second & 0xc0) == 0x80 && (third & 0xc0) == 0x80)
+            {
+                const unsigned code = ((first & 15u) << 12) | ((second & 63u) << 6) | (third & 63u);
+                if (code == 0x3000 || (code >= 0xff01 && code <= 0xff5e))
+                {
+                    char c = code == 0x3000 ? ' ' : static_cast<char>(code - 0xfee0);
+                    if (c >= 'A' && c <= 'Z')
+                        c = static_cast<char>(c + ('a' - 'A'));
+                    result.push_back(c);
+                    index += 3;
+                    continue;
+                }
+            }
+        }
+        char c = text[index++];
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c + ('a' - 'A'));
+        result.push_back(c);
+    }
+    const auto first = result.find_first_not_of(" \t\r\n\f\v");
+    if (first == std::string::npos)
+        return {};
+    const auto last = result.find_last_not_of(" \t\r\n\f\v");
+    return result.substr(first, last - first + 1);
+}
+
+Result execute(const Action &action, const Context &context)
 {
     Result result;
     const auto begin = std::chrono::steady_clock::now();
     try
     {
-        if (action.kind == "launch")
-        {
-            result.via = "launch";
-            const std::wstring path = wide(parameter(action, "path"));
-            if (path.empty())
-                throw std::invalid_argument("launch requires path");
-            const std::wstring arguments = wide(parameter(action, "args"));
-            const std::wstring directory = wide(parameter(action, "directory"));
-            const auto status = reinterpret_cast<std::intptr_t>(ShellExecuteW(nullptr, L"open", path.c_str(),
-                arguments.empty() ? nullptr : arguments.c_str(), directory.empty() ? nullptr : directory.c_str(), SW_SHOWNORMAL));
-            if (status <= 32)
-                throw std::runtime_error("ShellExecute failed (code " + std::to_string(status) + ")");
-            result.ok = true;
-            result.detail = "launched " + parameter(action, "path");
-        }
-        else if (action.kind == "key")
+        if (action.kind == "key")
         {
             result.via = "key";
             std::string chord = parameter(action, "chord");
@@ -159,18 +177,6 @@ Result execute(const intent::Action &action, const Context &context)
             send_chord(chord);
             result.ok = true;
             result.detail = "sent " + chord;
-        }
-        else if (action.kind == "wait")
-        {
-            result.via = "wait";
-            const std::string text = parameter(action, "ms");
-            int milliseconds = 0;
-            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), milliseconds);
-            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || milliseconds < 0 || milliseconds > 10000)
-                throw std::invalid_argument("wait.ms must be an integer in 0..10000");
-            std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
-            result.ok = true;
-            result.detail = "waited " + text + " ms";
         }
         else if (action.kind == "text" || action.kind == "speak")
         {
@@ -200,5 +206,13 @@ Result execute(const intent::Action &action, const Context &context)
     }
     result.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
     return result;
+}
+
+Result send_key_chord(std::string_view chord)
+{
+    Action action;
+    action.kind = "key";
+    action.params.emplace("chord", std::string(chord));
+    return execute(action, {});
 }
 }

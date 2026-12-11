@@ -46,6 +46,6 @@ HMI_TEST(application_settings_reject_external_configuration_and_data_paths)
     selected.voice.tts_model = outside;
     CHECK(!hmi::app::validate_settings_paths(selected, file, directory, &error));
     selected = defaults;
-    selected.voice.rules_file = outside;
+    selected.legacy_rules_file = outside;
     CHECK(!hmi::app::validate_settings_paths(selected, file, directory, &error));
 }
