@@ -39,10 +39,8 @@ sdkconfig.old
 *.cer
 *.der
 
-# Local experiment scaffolding, fixtures and traces.
-/tools/*.py
-/tools/*.sh
-!/tools/build-firmware-wsl.sh
+# Local build tooling, experiment scaffolding, fixtures and traces.
+/tools/
 /voice/tmp-fixtures/
 /firmware/voice/esp32/trace/
 *.log
